@@ -18,6 +18,7 @@ parser.add_argument("--exit", type=int, default=0)
 parser.add_argument("--garbage", action="store_true")
 parser.add_argument("--stderr-mb", type=int, default=0)
 parser.add_argument("--write", type=Path, help="file written instead of a report (EXPLAIN ANALYZE)")
+parser.add_argument("--result-mode", default="full", choices=["full", "count", "checksum"])
 args = parser.parse_args()
 
 if args.touch:
@@ -42,6 +43,6 @@ if args.t_file:
     args.t_file.write_text("\n".join(rest))
     t = float(first)
 print(json.dumps({
-    "rows": args.rows, "checksum": args.checksum, "t_total_s": t, "phases": {}, "extra": {},
-    "peak_rss_bytes": 1234,
+    "rows": args.rows, "checksum": None if args.result_mode == "count" else args.checksum,
+    "t_total_s": t, "phases": {}, "extra": {}, "peak_rss_bytes": 1234,
 }))

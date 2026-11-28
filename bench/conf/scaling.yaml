@@ -34,3 +34,5 @@ control_repeats: 10
 # Pause before every run: lets WSL2 return memory to the host, which reduces control-run noise.
 settle_s: 3.0
 seed: 20261115
+# Measured as before result mode A: every run delivers the whole result to the client.
+result_mode: full

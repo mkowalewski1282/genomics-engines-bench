@@ -202,6 +202,11 @@ def engine_versions(profile: str, *, ballista: bool) -> dict[str, str]:
     return versions
 
 
+def _engine_mode(engine, result_mode: str) -> str:
+    """The result mode an engine can run: Sail always delivers the whole result."""
+    return result_mode if engine.supports_result_modes else "full"
+
+
 def _skipped(reason: str) -> dict:
     return {**dict.fromkeys(_METRIC_KEYS), "valid": False, "invalid_reason": reason}
 
@@ -323,7 +328,9 @@ class _Series:
                 continue
             target = (self.directory / "explain" / f"{block.variant}-p{block.parallelism}"
                       / f"{scenario.id.replace('/', '_')}.txt")
-            command = engine.explain_command(scenario, target)
+            command = engine.explain_command(
+                scenario, target, _engine_mode(engine, self.cfg.run_mode(validating=False))
+            )
             if command is None:
                 return
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -339,9 +346,11 @@ class _Series:
                 engine.restart(grace_s=HARD_STOP_GRACE_S)
 
     def measure(self, engine, scenario: Scenario, expected: Expected | None,
-                label: str) -> tuple[dict, bool]:
-        """One run with metrics. The second element: whether the engine must be restarted (the
+                label: str, result_mode: str = "full") -> tuple[dict, bool]:
+        """One run with metrics, the runner asked for `result_mode` (an engine without result
+        mode A gets `full`). The second element: whether the engine must be restarted (the
         runner was killed or an engine process died)."""
+        result_mode = _engine_mode(engine, result_mode)
         # WSL2: memory freed by the previous run returns to the host after ~2 s, so runs started
         # at different intervals alternately hit warm and cold pages. The pause gives every run
         # the same starting state; outside WSL, a noise study decides whether it is needed.
@@ -360,15 +369,15 @@ class _Series:
         swap_before, swap_in_before = self.probe.pswpout(), self.probe.pswpin()
         mark = engine.log_mark()
         outcome = execute(
-            engine.command(scenario), timeout_s=self.cfg.timeout_s, mem_floor=self.mem_floor,
-            probe=self.probe, scratch=self.scratch, dead=engine.dead,
+            engine.command(scenario, result_mode), timeout_s=self.cfg.timeout_s,
+            mem_floor=self.mem_floor, probe=self.probe, scratch=self.scratch, dead=engine.dead,
         )
         swap_delta = self.probe.pswpout() - swap_before
         swap_in_delta = self.probe.pswpin() - swap_in_before
         report = report_error = None
         if outcome.killed is None and outcome.returncode == 0:
             try:
-                report = parse_report(outcome.stdout)
+                report = parse_report(outcome.stdout, result_mode)
             except ValueError as e:
                 report_error = str(e)
         reasons = invalid_reasons(
@@ -421,7 +430,10 @@ class _Series:
         try:
             for scenario in dict.fromkeys([*self.cfg.scenarios, self.cfg.control]):
                 self.out(_start_line(REFERENCE_VARIANT, 1, "reference", scenario.id))
-                measured, _ = self.measure(engine, scenario, None, f"{REFERENCE_VARIANT}-p1")
+                measured, _ = self.measure(
+                    engine, scenario, None, f"{REFERENCE_VARIANT}-p1",
+                    self.cfg.run_mode(validating=True),
+                )
                 row = self.row(scenario, REFERENCE_VARIANT, 1, engine.cpus, 0, 1, measured, reference=True)
                 self.write([row])
                 self.out(_progress(row))
@@ -457,7 +469,10 @@ class _Series:
                 measured = _skipped(f"skipped: {skipped[scenario.id]}")
             else:
                 self.out(_start_line(variant, p, _kind(position=position, warmup=warmup, rep=rep), scenario.id))
-                measured, restart = self.measure(eng, scenario, expected[scenario.id], f"{variant}-p{p}")
+                measured, restart = self.measure(
+                    eng, scenario, expected[scenario.id], f"{variant}-p{p}",
+                    self.cfg.run_mode(validating=warmup),
+                )
                 if restart:
                     if not is_control:
                         skipped[scenario.id] = measured["invalid_reason"]

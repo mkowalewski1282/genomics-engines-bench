@@ -485,5 +485,93 @@ def test_env_records_list_what_the_tool_sets(laptop, tmp_path):
     assert engine("ballista", 4, laptop, tmp_path).env_record() == {
         "BIO_TARGET_PARTITIONS": "4", "BALLISTA_GRPC_MAX_MESSAGE_BYTES": "536870912",
     }
+    assert engine("ballista_local", 4, laptop, tmp_path).env_record() == {
+        "BIO_TARGET_PARTITIONS": "4", "BALLISTA_GRPC_MAX_MESSAGE_BYTES": "536870912",
+        "BIO_INDEX_MODE": "local",
+    }
     sail = engine("sail", 4, laptop, tmp_path).env_record()
     assert sail["SAIL_CLUSTER__WORKER_INITIAL_COUNT"] == "4" and sail["POLARS_MAX_THREADS"] == "4"
+
+
+def _fake_cluster(monkeypatch) -> list[_FakePopen]:
+    spawned: list[_FakePopen] = []
+
+    def popen(argv, **kwargs):
+        spawned.append(_FakePopen(argv, **kwargs))
+        return spawned[-1]
+
+    monkeypatch.setattr(engines, "require_ballista_binaries", lambda profile: None)
+    monkeypatch.setattr(engines.subprocess, "Popen", popen)
+    monkeypatch.setattr(
+        engines, "_registered_executors", lambda port: sum("executor" in p.argv for p in spawned)
+    )
+    return spawned
+
+
+@pytest.mark.parametrize(
+    "variant, variable, value",
+    [("ballista_local", "BIO_INDEX_MODE", "local"), ("ballista_right", "BIO_OVERLAP_INDEX_SIDE", "right")],
+)
+def test_variant_env_reaches_cluster_and_client(variant, variable, value, laptop, tmp_path, monkeypatch):
+    spawned = _fake_cluster(monkeypatch)
+    ballista = engine(variant, 2, laptop, tmp_path)
+    ballista.start()
+    try:
+        assert all(p.env[variable] == value for p in spawned) and len(spawned) == 3
+        assert ballista.command(Scenario("overlap", "1-2")).env[variable] == value
+        assert ballista.env_record()[variable] == value
+    finally:
+        ballista.stop()
+    plain = engine("ballista", 2, laptop, tmp_path)
+    assert variable not in plain.env and variable not in plain.env_record()
+
+
+def test_index_dir_is_shared_and_removed_on_stop(laptop, tmp_path, monkeypatch):
+    """BIO_INDEX_DIR: one directory for the scheduler, the executors and the client, inside
+    the block's temporary directory, removed with it when the engine stops."""
+    spawned = _fake_cluster(monkeypatch)
+    ballista = engine("ballista", 2, laptop, tmp_path)
+    ballista.start()
+    try:
+        dirs = {p.env["BIO_INDEX_DIR"] for p in spawned}
+        assert len(dirs) == 1
+        index_dir = Path(dirs.pop())
+        assert ballista.command(Scenario("merge", "1")).env["BIO_INDEX_DIR"] == str(index_dir)
+        assert index_dir.parent == ballista.shuffle_dirs()[0].parent
+        index_dir.mkdir()
+        (index_dir / "index.arrow").write_bytes(b"x")
+    finally:
+        ballista.stop()
+    assert not index_dir.exists()
+
+
+@pytest.mark.parametrize("variant", ["polars_bio", "ballista"])
+def test_result_mode_is_passed_to_the_runner(variant, laptop, tmp_path, monkeypatch):
+    _fake_cluster(monkeypatch)
+    eng = engine(variant, 2, laptop, tmp_path)
+    eng.start()
+    try:
+        assert eng.supports_result_modes
+        full = eng.command(Scenario("merge", "1"))
+        count = eng.command(Scenario("merge", "1"), "count")
+        assert "--result-mode" not in full.argv
+        assert count.argv[-2:] == ["--result-mode", "count"]
+    finally:
+        eng.stop()
+
+
+def test_sail_always_delivers_the_full_result(laptop, tmp_path):
+    sail = engine("sail", 2, laptop, tmp_path)
+    assert not sail.supports_result_modes
+    assert "--result-mode" not in sail.command(Scenario("merge", "1"), "count").argv
+
+
+def test_ballista_log_metrics_include_index_build_time(laptop, tmp_path):
+    ballista = engine("ballista", 2, laptop, tmp_path)
+    (tmp_path / "logs").mkdir()
+    mark = ballista.log_mark()
+    (tmp_path / "logs" / "executor_2.log").write_text(
+        "INFO ballista_genomics::indexed_probe: index_build_ms=250 index_rows=9 index_bytes=99\n"
+    )
+    assert ballista.log_metrics(mark) == {"broadcast_bytes": 0, "index_build_s": 0.25}
+    assert ballista.log_metrics(ballista.log_mark()) == {"broadcast_bytes": 0}

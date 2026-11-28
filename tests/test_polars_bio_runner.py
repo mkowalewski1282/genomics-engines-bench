@@ -51,7 +51,8 @@ def test_single_partition_matches_polars_bio_oracle(op, parquet_dirs, parquet_ex
     assert set(got) == PROTOCOL_KEYS
     assert got["rows"] == sum(parquet_expected[op].values())
     assert got["checksum"] == expected_checksum(op, parquet_expected)
-    assert set(got["extra"]) == {"target_partitions", "checksum_s"}
+    assert set(got["extra"]) == {"target_partitions", "checksum_s", "result_mode"}
+    assert got["extra"]["result_mode"] == "full"
     assert set(got["phases"]) == {"first_batch_s"}
     assert got["extra"]["target_partitions"] == 1
     assert got["t_total_s"] > 0 and got["peak_rss_bytes"] > 10 * 2**20
@@ -101,3 +102,22 @@ def test_empty_result_reports_zero_rows(tmp_path):
     got = report(run_runner(["--op", "overlap", "--left", str(left), "--right", str(right), "--threads", "1"]))
     assert (got["rows"], got["checksum"]) == (0, "0x0000000000000000")
     assert 0 <= got["phases"]["first_batch_s"] <= got["t_total_s"]
+
+
+@pytest.mark.parametrize("op", OPS)
+def test_polars_bio_runner_count_mode_rows_match_full(op, parquet_dirs, parquet_expected):
+    """Result mode A: `count` counts rows and drops every batch at once (no checksum),
+    `checksum` computes the checksum while streaming; both match the full result."""
+    args = [*scenario_args(op, *parquet_dirs), "--threads", "1"]
+    count = report(run_runner([*args, "--result-mode", "count"]))
+    checksum = report(run_runner([*args, "--result-mode", "checksum"]))
+    assert count["rows"] == checksum["rows"] == sum(parquet_expected[op].values())
+    assert count["checksum"] is None
+    assert checksum["checksum"] == expected_checksum(op, parquet_expected)
+    assert (count["extra"]["result_mode"], checksum["extra"]["result_mode"]) == ("count", "checksum")
+    assert count["extra"]["checksum_s"] == checksum["extra"]["checksum_s"] == 0
+
+
+def test_polars_bio_runner_rejects_unknown_result_mode(parquet_dirs):
+    r = run_runner([*scenario_args("merge", *parquet_dirs), "--threads", "1", "--result-mode", "rows"])
+    assert r.returncode == 2 and r.stdout == ""

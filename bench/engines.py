@@ -32,7 +32,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from bench import logscan
-from bench.config import Scenario
+from bench.config import VARIANT_ENV, Scenario
 from bench.cpus import CpuLayout, control_cpus, cpus_for
 from bench.data.datasets import resolve
 from bench.procutil import EngineError, check_alive, free_port, wait_for_port
@@ -125,6 +125,12 @@ def scenario_args(scenario: Scenario, data_root: Path) -> list[str]:
     return args if right is None else [*args, "--right", str(right)]
 
 
+def result_mode_args(result_mode: str) -> list[str]:
+    """`--result-mode` of a runner; `full` is every runner's default, so it is not passed (the
+    command of a "full" series is the same as before result mode A)."""
+    return [] if result_mode == "full" else ["--result-mode", result_mode]
+
+
 def _python(module: str, cpus, args: list[str], env: dict[str, str]) -> Command:
     return Command(
         [*taskset(cpus), sys.executable, "-m", module, *args],
@@ -135,6 +141,8 @@ def _python(module: str, cpus, args: list[str], env: dict[str, str]) -> Command:
 
 class PolarsBioEngine:
     """polars-bio: a fresh process per run, no long-lived processes."""
+
+    supports_result_modes = True
 
     def __init__(self, threads: int, cpus, data_root: Path):
         self.threads, self.cpus, self.data_root = threads, tuple(cpus), data_root
@@ -154,15 +162,16 @@ class PolarsBioEngine:
     def dead(self) -> list[str]:
         return []
 
-    def command(self, scenario: Scenario) -> Command:
+    def command(self, scenario: Scenario, result_mode: str = "full") -> Command:
         return _python(
             "bench.runners.polars_bio_runner",
             self.cpus,
-            [*scenario_args(scenario, self.data_root), "--threads", str(self.threads)],
+            [*scenario_args(scenario, self.data_root), "--threads", str(self.threads),
+             *result_mode_args(result_mode)],
             {"POLARS_MAX_THREADS": str(self.threads)},
         )
 
-    def explain_command(self, scenario: Scenario, target: Path) -> Command | None:
+    def explain_command(self, scenario: Scenario, target: Path, result_mode: str = "full") -> Command | None:
         return None
 
     def log_mark(self) -> dict[Path, int]:
@@ -249,21 +258,28 @@ def _require_cpus(parallelism: int, cpus: tuple[int, ...]) -> None:
 class BallistaEngine:
     """Scheduler on the system core (`system`) + P executors with 1 slot each: executor k on a
     single CPU, cpus[k-1]. BIO_TARGET_PARTITIONS = P (at least 2, see
-    BALLISTA_MIN_TARGET_PARTITIONS) and BALLISTA_GRPC_MAX_MESSAGE_BYTES in all processes and in
-    the client; the client runs on `system`."""
+    BALLISTA_MIN_TARGET_PARTITIONS), BALLISTA_GRPC_MAX_MESSAGE_BYTES and the variant's
+    environment (`variant_env`, bench.config.VARIANT_ENV) in all processes and in the client; the
+    client runs on `system`. BIO_INDEX_DIR: one directory inside the block's temporary directory
+    for all processes and the client (the index file of mode shared), removed with it on stop."""
+
+    supports_result_modes = True
 
     def __init__(self, parallelism: int, cpus, *, system, profile: str, data_root: Path,
-                 log_dir: Path, grpc_max_message_bytes: int = GRPC_MAX_MESSAGE_BYTES):
+                 log_dir: Path, grpc_max_message_bytes: int = GRPC_MAX_MESSAGE_BYTES,
+                 variant_env: dict[str, str] | None = None):
         self.cpus, self.system = tuple(cpus), tuple(system)
         _require_cpus(parallelism, self.cpus)
         self.parallelism, self.profile = parallelism, profile
         self.data_root, self.log_dir = data_root, log_dir
         # At least 2 partitions: the binaries reject fewer (see BALLISTA_MIN_TARGET_PARTITIONS).
         partitions = max(parallelism, BALLISTA_MIN_TARGET_PARTITIONS)
+        self.variant_env = dict(variant_env or {})
         self.env = {
             **base_env(),
             "BIO_TARGET_PARTITIONS": str(partitions),
             "BALLISTA_GRPC_MAX_MESSAGE_BYTES": str(grpc_max_message_bytes),
+            **self.variant_env,
         }
         self.procs: dict[str, subprocess.Popen] = {}
         self.work_dirs: dict[str, Path] = {}
@@ -271,7 +287,7 @@ class BallistaEngine:
         self._tmp: Path | None = None
 
     def env_record(self) -> dict[str, str]:
-        keys = ("BIO_TARGET_PARTITIONS", "BALLISTA_GRPC_MAX_MESSAGE_BYTES")
+        keys = ("BIO_TARGET_PARTITIONS", "BALLISTA_GRPC_MAX_MESSAGE_BYTES", *self.variant_env)
         return {k: self.env[k] for k in keys}
 
     def start(self) -> None:
@@ -290,6 +306,7 @@ class BallistaEngine:
     def _start_once(self) -> None:
         self.log_dir.mkdir(parents=True, exist_ok=True)
         self._tmp = Path(tempfile.mkdtemp(prefix="bench_ballista_"))
+        self.env["BIO_INDEX_DIR"] = str(self._tmp / "index")
         self.port = free_port()
         try:
             self._spawn("scheduler", self.system, ["scheduler", "--port", str(self.port)])
@@ -357,17 +374,17 @@ class BallistaEngine:
     def dead(self) -> list[str]:
         return [name for name, proc in self.procs.items() if proc.poll() is not None]
 
-    def command(self, scenario: Scenario) -> Command:
+    def command(self, scenario: Scenario, result_mode: str = "full") -> Command:
         return Command(
             [*taskset(self.system), str(ballista_binary("bench_client", self.profile)),
-             *scenario_args(scenario, self.data_root)],
+             *scenario_args(scenario, self.data_root), *result_mode_args(result_mode)],
             {**self.env, "BALLISTA_SCHEDULER_URL": f"df://localhost:{self.port}"},
             BALLISTA_DIR,
         )
 
-    def explain_command(self, scenario: Scenario, target: Path) -> Command:
-        """An extra, unmeasured EXPLAIN ANALYZE run."""
-        command = self.command(scenario)
+    def explain_command(self, scenario: Scenario, target: Path, result_mode: str = "full") -> Command:
+        """An extra, unmeasured EXPLAIN ANALYZE run (of the plan of the given result mode)."""
+        command = self.command(scenario, result_mode)
         return Command([*command.argv, "--explain-analyze", str(target)], command.env, command.cwd)
 
     def log_mark(self) -> dict[Path, int]:
@@ -375,8 +392,14 @@ class BallistaEngine:
 
     def log_metrics(self, mark: dict[Path, int]) -> dict:
         """Bytes of broadcast payloads received by the executors during the run
-        (bio_phys_codec.rs logs every decoding of a node with a broadcast)."""
-        return {"broadcast_bytes": logscan.broadcast_bytes(logscan.text_since(mark))}
+        (bio_phys_codec.rs logs every decoding of a node with a broadcast) and the index build
+        time (`index_build_s`, when an executor built an index in this run)."""
+        text = logscan.text_since(mark)
+        metrics = {"broadcast_bytes": logscan.broadcast_bytes(text)}
+        index_build_s = logscan.index_build_s(text)
+        if index_build_s is not None:
+            metrics["index_build_s"] = index_build_s
+        return metrics
 
     def server_pids(self) -> dict[str, int]:
         return {name: proc.pid for name, proc in self.procs.items()}
@@ -387,7 +410,10 @@ class BallistaEngine:
 
 class SailEngine:
     """One Sail server process (local-cluster, P workers with 1 slot each) pinned to the block's
-    P CPUs (`cpus`); the client runner runs on the system core (`system`)."""
+    P CPUs (`cpus`); the client runner runs on the system core (`system`). The runner always
+    delivers the whole result (no result mode A)."""
+
+    supports_result_modes = False
 
     def __init__(self, parallelism: int, cpus, *, system, data_root: Path, log_dir: Path):
         self.cpus, self.system = tuple(cpus), tuple(system)
@@ -449,7 +475,7 @@ class SailEngine:
     def dead(self) -> list[str]:
         return ["sail_server"] if self.proc is not None and self.proc.poll() is not None else []
 
-    def command(self, scenario: Scenario) -> Command:
+    def command(self, scenario: Scenario, result_mode: str = "full") -> Command:
         return _python(
             "bench.runners.sail_runner",
             self.system,
@@ -457,7 +483,7 @@ class SailEngine:
             {},
         )
 
-    def explain_command(self, scenario: Scenario, target: Path) -> Command | None:
+    def explain_command(self, scenario: Scenario, target: Path, result_mode: str = "full") -> Command | None:
         return None
 
     def log_mark(self) -> dict[Path, int]:
@@ -488,10 +514,10 @@ def make_engine(variant: str, parallelism: int, *, layout: CpuLayout, data_root:
         return PolarsBioEngine(CONTROL_THREADS, control_cpus(layout), data_root)
     if variant == "polars_bio":
         return PolarsBioEngine(parallelism, cpus_for(layout, parallelism), data_root)
-    if variant == "ballista":
+    if variant in VARIANT_ENV:
         return BallistaEngine(
             parallelism, cpus_for(layout, parallelism), system=layout.system, profile=profile,
-            data_root=data_root, log_dir=log_dir,
+            data_root=data_root, log_dir=log_dir, variant_env=VARIANT_ENV[variant],
         )
     if variant == "sail":
         return SailEngine(

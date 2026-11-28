@@ -2,7 +2,7 @@
 
 The orchestrator records the log sizes before a run (`mark`) and after the run reads only the
 appended text (`text_since`): the number of Sail session workers and the size of the broadcast
-payloads received by Ballista executors."""
+payloads received by Ballista executors and the index build time of Ballista."""
 
 from __future__ import annotations
 
@@ -14,6 +14,8 @@ from typing import Iterable
 WORKER_READY = re.compile(r"worker (\d+) server is ready")
 #: Ballista executor line logged when decoding a node with a broadcast (bio_phys_codec.rs).
 BROADCAST_DECODED = re.compile(r"broadcast payload decoded: (\d+) bytes")
+#: Ballista executor line logged by the task that built the index of a query (indexed_probe.rs).
+INDEX_BUILT = re.compile(r"index_build_ms=(\d+) index_rows=\d+ index_bytes=\d+")
 
 
 def mark(paths: Iterable[Path]) -> dict[Path, int]:
@@ -42,3 +44,10 @@ def sail_workers(text: str) -> int:
 
 def broadcast_bytes(text: str) -> int:
     return sum(int(n) for n in BROADCAST_DECODED.findall(text))
+
+
+def index_build_s(text: str) -> float | None:
+    """Index build time of the run in seconds: the longest of the builds (mode shared: one,
+    mode local: one per executor); None when no executor built an index."""
+    builds = [int(ms) for ms in INDEX_BUILT.findall(text)]
+    return max(builds) / 1000 if builds else None

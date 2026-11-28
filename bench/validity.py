@@ -24,8 +24,10 @@ def _is_int(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def parse_report(stdout: str) -> dict:
-    """A single non-empty JSON line conforming to the runner protocol; otherwise ValueError with a description."""
+def parse_report(stdout: str, result_mode: str = "full") -> dict:
+    """A single non-empty JSON line conforming to the runner protocol; otherwise ValueError with a
+    description. `result_mode` is the runner's --result-mode: in `count` the checksum is not
+    computed and must be null, otherwise it must be present."""
     lines = [line for line in stdout.splitlines() if line.strip()]
     if len(lines) != 1:
         raise ValueError(f"runner stdout: expected one JSON line, got {len(lines)}")
@@ -40,7 +42,12 @@ def parse_report(stdout: str) -> dict:
         raise ValueError(f"runner stdout: missing fields {missing}")
     if not (_is_int(report["rows"]) and report["rows"] >= 0):
         raise ValueError(f"runner stdout: rows = {report['rows']!r}")
-    if not (isinstance(report["checksum"], str) and _CHECKSUM.fullmatch(report["checksum"])):
+    if result_mode == "count":
+        if report["checksum"] is not None:
+            raise ValueError(
+                f"runner stdout: checksum = {report['checksum']!r} in mode count (expected null)"
+            )
+    elif not (isinstance(report["checksum"], str) and _CHECKSUM.fullmatch(report["checksum"])):
         raise ValueError(f"runner stdout: checksum = {report['checksum']!r}")
     t = report["t_total_s"]
     if isinstance(t, bool) or not isinstance(t, (int, float)) or t < 0:
@@ -67,7 +74,8 @@ def invalid_reasons(
     - killed by the orchestrator (timeout, memory guard) — the reason as is;
     - a non-zero exit code — with the last stderr line;
     - no valid JSON line;
-    - a row count or checksum different from the reference;
+    - a row count or checksum different from the reference (the checksum only when the report
+      has one: in result mode A the measured runs report rows only);
     - an increase of pswpout or pswpin (a series starts from empty swap, so every swap-in
       comes from the measurement)."""
     reasons: list[str] = []
@@ -80,7 +88,7 @@ def invalid_reasons(
     elif expected is not None:
         if report["rows"] != expected.rows:
             reasons.append(f"row count {report['rows']} ≠ reference {expected.rows}")
-        if report["checksum"] != expected.checksum:
+        if report["checksum"] is not None and report["checksum"] != expected.checksum:
             reasons.append(f"checksum {report['checksum']} ≠ reference {expected.checksum}")
     if pswpout_delta:
         reasons.append(f"swap: pswpout +{pswpout_delta}")

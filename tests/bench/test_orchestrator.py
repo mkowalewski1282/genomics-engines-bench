@@ -47,9 +47,11 @@ class FakeEngine:
     """Engine without processes: the runner is fake_runner.py with arguments depending on the
     variant and scenario; start, stop and restart go to a shared journal."""
 
-    def __init__(self, variant, parallelism, args_for, log, cpus):
+    def __init__(self, variant, parallelism, args_for, log, cpus, modes):
         self.variant, self.n, self.args_for, self.log = variant, parallelism, args_for, log
-        self.cpus = cpus
+        self.cpus, self.modes = cpus, modes
+        # As the real engines: Sail always delivers the whole result.
+        self.supports_result_modes = variant != "sail"
         self.pids: dict[str, int] = {}
         self.logged: dict = {}
         self.explain_args: list[str] | None = None
@@ -76,11 +78,14 @@ class FakeEngine:
             return ["executor_1"]
         return []
 
-    def command(self, scenario):
+    def command(self, scenario, result_mode="full"):
+        self.modes.append((self.variant, scenario.id, result_mode))
         args = self.args_for(self.variant, self.n, scenario)
+        if result_mode != "full":
+            args = [*args, "--result-mode", result_mode]
         return Command([sys.executable, str(FAKE_RUNNER), *args], dict(os.environ), REPO)
 
-    def explain_command(self, scenario, target):
+    def explain_command(self, scenario, target, result_mode="full"):
         if self.variant != "ballista":
             return None
         args = self.explain_args or ["--write", str(target)]
@@ -101,14 +106,18 @@ class FakeEngine:
 
 def make_factory(args_for=lambda variant, n, scenario: [], customize=None, layout=LAPTOP):
     log: list[tuple] = []
+    modes: list[tuple] = []
 
     def factory(variant, parallelism):
-        engine = FakeEngine(variant, parallelism, args_for, log, fake_cpus(layout, variant, parallelism))
+        engine = FakeEngine(
+            variant, parallelism, args_for, log, fake_cpus(layout, variant, parallelism), modes
+        )
         if customize:
             customize(engine)
         return engine
 
     factory.log = log
+    factory.modes = modes
     return factory
 
 
@@ -139,6 +148,8 @@ def config(**overrides):
         "control_tolerance": 0.5,
         "control": {"op": "overlap", "pair": "1-2"},
         "control_repeats": 1,
+        # The whole result in every run, unless a test is about result mode A.
+        "result_mode": "full",
     }
     raw.update(overrides)
     return parse(raw)
@@ -314,9 +325,9 @@ def test_control_runs_happen_while_the_block_engine_is_stopped(tmp_path):
     def customize(engine):
         original = engine.command
 
-        def command(scenario):
+        def command(scenario, result_mode="full"):
             engine.log.append(("run", engine.variant, engine.n))
-            return original(scenario)
+            return original(scenario, result_mode)
 
         engine.command = command
 
@@ -410,7 +421,7 @@ def test_engine_start_failure_is_reported_and_other_blocks_run(tmp_path):
 def test_interrupt_keeps_finished_rows_and_stops_engine(tmp_path):
     def customize(engine):
         if engine.variant == "ballista":
-            def command(scenario):
+            def command(scenario, result_mode="full"):
                 raise KeyboardInterrupt
             engine.command = command
 
@@ -885,3 +896,46 @@ def test_progress_lines_name_parallelism(tmp_path):
     run(tmp_path, out=lines.append)
     assert any(line.startswith("ballista") and " P=1 " in line for line in lines)
     assert not any(" N=" in line for line in lines)
+
+
+def test_measured_runs_use_count_and_warmup_uses_checksum(tmp_path):
+    """Result mode A: the reference and warm-up runs validate the checksum, the measured and
+    control runs report rows only."""
+    factory = make_factory()
+    summary = run(tmp_path, cfg=config(result_mode="a"), factory=factory)
+    df = rows(summary)
+    assert df["valid"].all() and summary.ok
+    assert df.filter(pl.col("is_reference"))["checksum"].is_not_null().all()
+    for variant in ("polars_bio", "ballista"):
+        b = block(df, variant)
+        assert b.filter(pl.col("is_warmup"))["checksum"].is_not_null().all()
+        assert b.filter(~pl.col("is_warmup"))["checksum"].is_null().all()
+    assert df.filter(pl.col("is_control"))["checksum"].is_null().all()
+    modes = {(variant, mode) for variant, _, mode in factory.modes}
+    assert modes == {
+        ("polars_bio_ref", "checksum"), ("polars_bio", "checksum"), ("polars_bio", "count"),
+        ("ballista", "checksum"), ("ballista", "count"), ("polars_bio_control", "count"),
+    }
+
+
+def test_count_runs_with_wrong_rows_are_invalid(tmp_path):
+    def args_for(variant, n, scenario):
+        return ["--rows", "4"] if (variant, scenario.op) == ("ballista", "merge") else []
+
+    bad = rows(run(tmp_path, cfg=config(result_mode="a"), factory=make_factory(args_for)))
+    bad = bad.filter(~pl.col("valid"))
+    assert bad.height == 3 and set(bad["invalid_reason"]) == {"row count 4 ≠ reference 3"}
+
+
+def test_sail_runs_full_in_result_mode_a(tmp_path):
+    factory = make_factory()
+    summary = run(tmp_path, cfg=config(result_mode="a", variants=["sail"]), factory=factory)
+    assert rows(summary)["valid"].all()
+    assert {mode for variant, _, mode in factory.modes if variant == "sail"} == {"full"}
+    assert block(rows(summary), "sail")["checksum"].is_not_null().all()
+
+
+def test_full_series_never_asks_for_another_mode(tmp_path):
+    factory = make_factory()
+    run(tmp_path, cfg=config(result_mode="full"), factory=factory)
+    assert {mode for _, _, mode in factory.modes} == {"full"}
