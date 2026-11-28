@@ -183,13 +183,16 @@ def test_sail_reports_workers_and_phases(series):
 
 
 @pytest.mark.parallelism(2)
-def test_ballista_broadcast_volume_is_measured(series):
+def test_ballista_index_build_is_measured_and_nothing_is_broadcast(series):
+    """Ballista builds an index in every run of overlap, nearest and coverage (a new query) and
+    logs its build time (`extra.index_build_s`); no table travels in a task plan any more
+    (`broadcast_bytes` = 0)."""
     _, df = series
     is_ballista = pl.col("variant").str.starts_with("ballista")
-    ballista = df.filter(is_ballista & ~pl.col("is_reference"))
-    broadcast = ballista.filter(pl.col("op").is_in(["nearest", "coverage"]))
-    assert (broadcast["broadcast_bytes"] > 0).all()
-    assert (ballista.filter(~pl.col("op").is_in(["nearest", "coverage"]))["broadcast_bytes"] == 0).all()
+    ballista = df.filter(is_ballista & ~pl.col("is_reference") & ~pl.col("is_control"))
+    indexed = ballista.filter(pl.col("op").is_in(["overlap", "nearest", "coverage"]))
+    assert all(json.loads(e)["index_build_s"] >= 0 for e in indexed["extra"])
+    assert (ballista["broadcast_bytes"] == 0).all()
     assert df.filter(~is_ballista)["broadcast_bytes"].is_null().all()
 
 
