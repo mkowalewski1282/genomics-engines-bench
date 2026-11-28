@@ -137,10 +137,17 @@ def test_memory_is_measured_per_process(series):
 
 @pytest.mark.parallelism(2)
 def test_ballista_shuffle_volume_is_measured(series):
+    """The stage files of every Ballista run are measured. Subtract's only stage writes one result
+    row per task (mode A); merge also exchanges its partial results, so it writes more."""
     _, df = series
     is_ballista = pl.col("variant").str.starts_with("ballista")
-    ballista = df.filter(is_ballista)
-    assert (ballista.filter(pl.col("op").is_in(["merge", "subtract"]))["shuffle_bytes"] > 0).all()
+    ballista = df.filter(is_ballista & ~pl.col("is_reference") & ~pl.col("is_control"))
+    assert (ballista["shuffle_bytes"] > 0).all()
+    for (variant, p), cell in ballista.group_by(["variant", "parallelism"]):
+        merge = cell.filter(pl.col("op") == "merge")["shuffle_bytes"]
+        subtract = cell.filter(pl.col("op") == "subtract")["shuffle_bytes"]
+        if len(merge) and len(subtract):
+            assert merge.min() > subtract.max(), (variant, p, merge.to_list(), subtract.to_list())
     assert df.filter(~is_ballista)["shuffle_bytes"].is_null().all()
 
 
@@ -183,17 +190,16 @@ def test_sail_reports_workers_and_phases(series):
 
 
 @pytest.mark.parallelism(2)
-def test_ballista_index_build_is_measured_and_nothing_is_broadcast(series):
+def test_ballista_index_build_is_measured(series):
     """Ballista builds an index in every run of overlap, nearest and coverage (a new query) and
-    logs its build time (`extra.index_build_s`); no table travels in a task plan any more
-    (`broadcast_bytes` = 0)."""
+    logs its build time (`extra.index_build_s`). No table travels in a task plan any more, so
+    nothing measures a broadcast (`broadcast_bytes` stays null)."""
     _, df = series
     is_ballista = pl.col("variant").str.starts_with("ballista")
     ballista = df.filter(is_ballista & ~pl.col("is_reference") & ~pl.col("is_control"))
     indexed = ballista.filter(pl.col("op").is_in(["overlap", "nearest", "coverage"]))
     assert all(json.loads(e)["index_build_s"] >= 0 for e in indexed["extra"])
-    assert (ballista["broadcast_bytes"] == 0).all()
-    assert df.filter(~is_ballista)["broadcast_bytes"].is_null().all()
+    assert df["broadcast_bytes"].is_null().all()
 
 
 @pytest.mark.parallelism(2)

@@ -1,0 +1,84 @@
+# Index-once series: polars-bio against Ballista with the index built once per query
+# (engines/ballista-genomics: IndexedProbeExec over P equal row ranges of the probe input, the
+# two-phase merge), at P = 1, 2, 4 and 8 CPUs, in result mode A (the result stays with the engine;
+# the warm-up run validates the row count and the checksum, the measured runs count rows).
+# Scenarios: the operations and pairs of the polars-bio benchmark
+# (conf/blog/benchmark_single_thread-4tools-benchmark-2026.yaml of polars-bio-bench).
+#   uv run python -m bench.orchestrator bench/conf/index_once.yaml
+# Report: uv run python -m bench.report bench/results/index_once/<time>
+#
+# Variants (bench/config.py, VARIANT_ENV):
+#   polars_bio      one process with P threads on P CPUs;
+#   ballista        P executors with 1 slot each; the index is built by one task into a file that
+#                   every executor maps (BIO_INDEX_MODE=shared); overlap indexes the smaller input;
+#   ballista_local  as ballista, but every executor process builds the index itself (local);
+#   ballista_right  as ballista, but overlap always indexes df2, as polars-bio does - it differs
+#                   from ballista only for overlap, so its other cells are skipped.
+#
+# Runs (bench/orchestrator.py, run_block): a block = 2·10 control runs + (1 warm-up + 5 rounds)
+# × its scenarios: 20 + 6·31 = 206 runs for polars_bio, ballista and ballista_local, 20 + 6·6 = 56
+# for ballista_right; 16 blocks = 12·206 + 4·56 = 2696 runs (fewer the cells skipped below), plus
+# 31 reference runs. Run times from the memory trial (P = 8, release binaries): up to ~16 s for
+# overlap 7-8 / 8-7 (warm-up with checksum), ~1-9 s for the rest; at P = 1 polars-bio overlap 7-8
+# takes ~70 s. Expect 5-8 hours, more when blocks are repeated after a control-run drift.
+#
+# Memory trial of 2026-11-28 (P = 8, one warm-up and one measured run of 7-8, 8-7, subtract 5-1 and
+# merge 5 per variant, on the 5 GB WSL2 VM): the cells skipped at P = 8 below swapped out
+# hundreds of MB (pswpout 2.7·10^4 - 1.9·10^5 pages) or stopped at the memory guard (MemAvailable
+# < 300 MiB). Cells that swapped out only a few MB stay in the series - with the RAM checklist the
+# machine has more free memory, and a run that touches swap is invalid anyway.
+series: index_once
+scenarios:
+  - {op: overlap, pair: "1-2"}
+  - {op: overlap, pair: "2-1"}
+  - {op: overlap, pair: "3-7"}
+  - {op: overlap, pair: "7-3"}
+  - {op: overlap, pair: "7-8"}
+  - {op: overlap, pair: "8-7"}
+  - {op: nearest, pair: "1-2"}
+  - {op: nearest, pair: "2-1"}
+  - {op: nearest, pair: "3-7"}
+  - {op: nearest, pair: "7-3"}
+  - {op: nearest, pair: "7-8"}
+  - {op: nearest, pair: "8-7"}
+  - {op: coverage, pair: "1-2"}
+  - {op: coverage, pair: "2-1"}
+  - {op: coverage, pair: "3-7"}
+  - {op: coverage, pair: "7-3"}
+  - {op: coverage, pair: "7-8"}
+  - {op: coverage, pair: "8-7"}
+  - {op: subtract, pair: "1-2"}
+  - {op: subtract, pair: "2-1"}
+  - {op: subtract, pair: "3-7"}
+  - {op: subtract, pair: "7-3"}
+  - {op: subtract, pair: "7-8"}
+  - {op: subtract, pair: "8-7"}
+  - {op: subtract, pair: "5-1"}
+  - {op: merge, dataset: 5}
+  - {op: merge, dataset: 1}
+  - {op: merge, dataset: 2}
+  - {op: merge, dataset: 3}
+  - {op: merge, dataset: 7}
+  - {op: merge, dataset: 8}
+variants: [polars_bio, ballista, ballista_local, ballista_right]
+parallelism: [1, 2, 4, 8]
+repeats: 5
+warmup: 1
+control_repeats: 10
+# Pause before every run: lets WSL2 return memory to the host, which reduces control-run noise.
+settle_s: 3.0
+seed: 20261128
+result_mode: a
+skip:
+  - {variant: ballista_right, op: nearest, reason: "ballista_right differs from ballista only for overlap"}
+  - {variant: ballista_right, op: coverage, reason: "ballista_right differs from ballista only for overlap"}
+  - {variant: ballista_right, op: subtract, reason: "ballista_right differs from ballista only for overlap"}
+  - {variant: ballista_right, op: merge, reason: "ballista_right differs from ballista only for overlap"}
+  - {variant: polars_bio, scenario: overlap/7-8, parallelism: 8,
+     reason: "memory trial: swapped out 7.3·10^2 MB and hit the memory guard at P = 8 on 5 GB"}
+  - {variant: ballista_right, scenario: overlap/7-8, parallelism: 8,
+     reason: "memory trial: swapped out 1.7-3.6·10^2 MB and hit the memory guard at P = 8 on 5 GB (8 executors probing an index of ex-rna)"}
+  - {variant: ballista_local, scenario: nearest/7-8, parallelism: 8,
+     reason: "memory trial: hit the memory guard at P = 8 on 5 GB (8 executors each building the nearest index of ex-rna)"}
+  - {variant: ballista_local, scenario: coverage/7-8, parallelism: 8,
+     reason: "memory trial: swapped out up to 1.1·10^2 MB at P = 8 on 5 GB (8 executors each building the coverage index of ex-rna)"}

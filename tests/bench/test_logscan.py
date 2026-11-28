@@ -16,16 +16,6 @@ def test_sail_workers_counts_distinct_ids():
     assert logscan.sail_workers("") == 0
 
 
-def test_broadcast_bytes_sums_decoded_payloads():
-    text = (
-        "2026-10-09 INFO ballista_genomics::bio_phys_codec: broadcast payload decoded: 1000 bytes\n"
-        "noise\n"
-        "2026-10-09 INFO ballista_genomics::bio_phys_codec: broadcast payload decoded: 24 bytes\n"
-    )
-    assert logscan.broadcast_bytes(text) == 1024
-    assert logscan.broadcast_bytes("") == 0
-
-
 def test_text_since_reads_only_new_lines(tmp_path):
     log = tmp_path / "engine.log"
     log.write_text("before\n")

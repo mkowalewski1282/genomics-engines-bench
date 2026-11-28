@@ -22,6 +22,7 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -206,6 +207,8 @@ def ballista_sources(binary: str | None = None) -> list[Path]:
     cargo relinks only the binaries whose entry points changed, so other binaries' entry points
     do not count."""
     files = [BALLISTA_DIR / "Cargo.toml", BALLISTA_DIR / "Cargo.lock"]
+    # The build configuration: the target CPU decides the COITree variant (`.cargo/config.toml`).
+    files += [BALLISTA_DIR / ".cargo" / "config.toml", BALLISTA_DIR / "rust-toolchain.toml"]
     src, bin_dir = BALLISTA_DIR / "src", BALLISTA_DIR / "src" / "bin"
     files.extend(p for p in src.rglob("*.rs") if p.is_file() and bin_dir not in p.parents)
     vendor = BALLISTA_DIR / "vendor"
@@ -242,6 +245,43 @@ def require_ballista_binaries(profile: str) -> None:
         newest = max(ballista_sources(name), key=lambda p: p.stat().st_mtime, default=None)
         if newest is not None and binary.stat().st_mtime < newest.stat().st_mtime:
             raise EngineError(f"binary {binary} is older than {newest} - rebuild it: {build}")
+
+
+#: The COITree variant of the polars-bio 0.37 wheel per machine: the Linux x86_64 wheel is built
+#: for `target-cpu=skylake` (AVX2, `AVXCOITree`), the aarch64 one uses NEON.
+POLARS_BIO_COITREES_VARIANT = {"x86_64": "avx", "aarch64": "neon"}
+
+
+def uses_ballista(variants) -> bool:
+    return any(v.startswith("ballista") for v in variants)
+
+
+def ballista_build_info(profile: str) -> dict:
+    """What the measured bench_client reports about its build (`--version-info`: versions, the
+    Ballista settings of the cluster configuration, the COITree variant)."""
+    binary = ballista_binary("bench_client", profile)
+    done = subprocess.run([str(binary), "--version-info"], capture_output=True, text=True, timeout=60)
+    if done.returncode != 0:
+        raise EngineError(f"{binary} --version-info failed: {done.stderr.strip()[-500:]}")
+    return json.loads(done.stdout)
+
+
+def require_ballista_variant(profile: str) -> None:
+    """bench_client must use the COITree variant of the polars-bio wheel. A RUSTFLAGS or
+    CARGO_ENCODED_RUSTFLAGS in the build environment overrides `.cargo/config.toml` and gives the
+    basic variant without any other sign."""
+    expected = POLARS_BIO_COITREES_VARIANT.get(platform.machine())
+    if expected is None:
+        return
+    got = ballista_build_info(profile).get("coitrees_variant")
+    if got != expected:
+        where = _shown(BALLISTA_DIR)
+        flag = "--release " if profile == "release" else ""
+        raise EngineError(
+            f"bench_client uses the COITree variant {got!r}, the polars-bio wheel {expected!r} - "
+            f"rebuild without RUSTFLAGS: cd {where} && touch src/lib.rs && env -u RUSTFLAGS "
+            f"-u CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_JOBS=1 cargo build {flag}--bin ballista_node --bin bench_client"
+        )
 
 
 def _registered_executors(port: int) -> int:
@@ -391,11 +431,11 @@ class BallistaEngine:
         return logscan.mark(self.log_dir / f"executor_{k}.log" for k in range(1, self.parallelism + 1))
 
     def log_metrics(self, mark: dict[Path, int]) -> dict:
-        """Bytes of broadcast payloads received by the executors during the run
-        (bio_phys_codec.rs logs every decoding of a node with a broadcast) and the index build
-        time (`index_build_s`, when an executor built an index in this run)."""
+        """The index build time (`index_build_s`, when an executor built an index in this run).
+        No broadcast is measured any more: task plans carry no data (the `broadcast_bytes`
+        column stays null)."""
         text = logscan.text_since(mark)
-        metrics = {"broadcast_bytes": logscan.broadcast_bytes(text)}
+        metrics = {}
         index_build_s = logscan.index_build_s(text)
         if index_build_s is not None:
             metrics["index_build_s"] = index_build_s

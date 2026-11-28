@@ -38,7 +38,7 @@ from bench.cpus import CpuLayout, max_parallelism, read_layout, uses_smt
 from bench.data.datasets import data_dir
 from bench.engines import (
     BALLISTA_DIR, CONTROL_THREADS, CONTROL_VARIANT, PROFILES, REFERENCE_VARIANT, REPO, Command,
-    ballista_binary, make_engine,
+    ballista_binary, ballista_build_info, make_engine, uses_ballista,
 )
 from bench.procutil import EngineError
 from bench.results import ResultsWriter, to_parquet
@@ -57,6 +57,8 @@ HARD_STOP_GRACE_S = 3.0
 #: Reason in the rows of a block whose P exceeds the number of CPUs outside the system core —
 #: these rows are expected: the series goes on and passes, and the report shows the gap.
 SKIPPED_P_REASON = "skipped: P exceeds available CPUs"
+#: Prefix of the reason of a cell the configuration skips (`skip`, bench/config.py).
+SKIPPED_BY_CONFIG = "skipped by configuration: "
 
 _METRIC_KEYS = (
     "valid", "invalid_reason", "rows", "checksum", "t_total_s", "wall_s", "phases", "extra",
@@ -199,6 +201,12 @@ def engine_versions(profile: str, *, ballista: bool) -> dict[str, str]:
             versions[f"{name}_sha256"] = (
                 hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else "missing"
             )
+        try:
+            info = ballista_build_info(profile)
+        except (OSError, EngineError, ValueError, subprocess.SubprocessError) as e:
+            info = {"error": str(e)[:200]}
+        versions["ballista_coitrees_variant"] = str(info.get("coitrees_variant", "unknown"))
+        versions["bench_client_version_info"] = json.dumps(info, sort_keys=True)
     return versions
 
 
@@ -255,7 +263,7 @@ class _Series:
         self.env_records: dict[str, dict[str, str]] = {}
         self.failed_logs = 0
         self.git_commit = git_commit()
-        self.versions = json.dumps(engine_versions(profile, ballista="ballista" in cfg.variants))
+        self.versions = json.dumps(engine_versions(profile, ballista=uses_ballista(cfg.variants)))
 
     def record_env(self, label: str, engine) -> None:
         """Environment variables set by the tool for a block → the series' env.json."""
@@ -296,7 +304,8 @@ class _Series:
             if row["valid"]:
                 continue
             self.summary.invalid += 1
-            if row["invalid_reason"] == SKIPPED_P_REASON or any(
+            reason = row["invalid_reason"] or ""
+            if reason == SKIPPED_P_REASON or reason.startswith(SKIPPED_BY_CONFIG) or any(
                 e.matches(row) for e in self.cfg.expected_invalid
             ):
                 self.summary.expected += 1
@@ -457,6 +466,13 @@ class _Series:
         self.record_env("control", control)
         self.record_env(block.label, engine)
         skipped: dict[str, str] = {}
+        # Cells the configuration skips: one row each, never run (not in the warm-up, the rounds
+        # or the EXPLAIN pass).
+        configured = {s.id: r for s in self.cfg.scenarios if (r := self.cfg.skip_reason(s, block))}
+        for scenario in self.cfg.scenarios:
+            if scenario.id in configured:
+                rows.append(self.row(scenario, block.variant, block.parallelism, None, 0, attempt,
+                                     _skipped(SKIPPED_BY_CONFIG + configured[scenario.id])))
         # Result mode A: the measured runs report rows only, so a scenario whose validating
         # (warm-up) run was invalid has its measured runs of the block invalidated too.
         failed_validation: dict[str, str] = {}
@@ -508,12 +524,14 @@ class _Series:
         try:
             for w in range(1, self.cfg.warmup + 1):
                 for scenario in round_order(self.cfg, block, f"warmup-{w}"):
-                    run(scenario, 0, warmup=True)
+                    if scenario.id not in configured:
+                        run(scenario, 0, warmup=True)
             for r in range(1, self.cfg.repeats + 1):
                 for scenario in round_order(self.cfg, block, str(r)):
-                    run(scenario, r)
+                    if scenario.id not in configured:
+                        run(scenario, r)
             if self.cfg.explain:
-                self.explain_pass(engine, block, skipped)
+                self.explain_pass(engine, block, {**skipped, **configured})
         finally:
             engine.stop()
         end = controls("end")

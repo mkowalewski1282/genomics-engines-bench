@@ -266,3 +266,50 @@ def test_settle_s_accepts_non_negative_numbers(value):
 def test_settle_s_rejects_negative_boolean_and_text(value):
     with pytest.raises(ConfigError, match="settle_s"):
         parse(raw(settle_s=value))
+
+
+def test_skip_entries_exclude_cells_of_a_variant():
+    cfg = parse(raw(skip=[
+        {"variant": "ballista", "op": "merge", "reason": "overlap only"},
+        {"variant": "polars_bio", "scenario": "overlap/1-2", "parallelism": 4, "reason": "memory"},
+    ]))
+    merge, overlap = Scenario("merge", "1"), Scenario("overlap", "1-2")
+    assert cfg.skip_reason(merge, Block("ballista", 1)) == "overlap only"
+    assert cfg.skip_reason(overlap, Block("ballista", 1)) is None
+    assert cfg.skip_reason(merge, Block("polars_bio", 1)) is None
+    assert cfg.skip_reason(overlap, Block("polars_bio", 4)) == "memory"
+    assert cfg.skip_reason(overlap, Block("polars_bio", 1)) is None
+
+
+@pytest.mark.parametrize("entry, message", [
+    ({"variant": "ballista", "op": "merge"}, "reason"),
+    ({"variant": "ballista", "op": "merge", "reason": ""}, "reason"),
+    ({"variant": "spark", "op": "merge", "reason": "x"}, "unknown variant"),
+    ({"variant": "ballista", "op": "nearest", "reason": "x"}, "not an operation of this series"),
+    ({"variant": "ballista", "scenario": "merge/9", "reason": "x"}, "not a scenario of this series"),
+    ({"variant": "ballista", "reason": "x"}, "op or scenario"),
+    ({"variant": "ballista", "op": "merge", "scenario": "merge/1", "reason": "x"}, "op or scenario"),
+    ({"variant": "ballista", "op": "merge", "reason": "x", "parallelism": 0}, "parallelism"),
+    ({"variant": "ballista", "op": "merge", "reason": "x", "when": 1}, "unknown keys"),
+])
+def test_invalid_skip_entries_are_rejected(entry, message):
+    with pytest.raises(ConfigError, match=message):
+        parse(raw(skip=[entry]))
+
+
+def test_index_once_config_loads():
+    """The index-once series: 31 scenarios of the polars-bio benchmark, the four variants at
+    P = 1, 2, 4, 8 in result mode A; ballista_right (overlap indexes df2) only for overlap - its
+    other cells are skipped with a reason."""
+    cfg = load(REPO / "bench" / "conf" / "index_once.yaml")
+    pairs = ["1-2", "2-1", "3-7", "7-3", "7-8", "8-7"]
+    want = {f"{op}/{p}" for op in ("overlap", "nearest", "coverage") for p in pairs}
+    want |= {f"subtract/{p}" for p in [*pairs, "5-1"]} | {f"merge/{d}" for d in ("5", "1", "2", "3", "7", "8")}
+    assert len(cfg.scenarios) == 31 and {s.id for s in cfg.scenarios} == want
+    assert cfg.variants == ("polars_bio", "ballista", "ballista_local", "ballista_right")
+    assert cfg.parallelism == (1, 2, 4, 8)
+    assert cfg.result_mode == "a" and cfg.warmup >= 1
+    for p in cfg.parallelism:
+        for s in cfg.scenarios:
+            if s.op != "overlap":
+                assert cfg.skip_reason(s, Block("ballista_right", p)), (s.id, p)

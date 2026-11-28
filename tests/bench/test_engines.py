@@ -8,6 +8,7 @@ cd engines/ballista-genomics && CARGO_BUILD_JOBS=1 cargo build --bins"""
 from __future__ import annotations
 
 import itertools
+import json
 import os
 import signal
 import socket
@@ -574,5 +575,55 @@ def test_ballista_log_metrics_include_index_build_time(laptop, tmp_path):
     (tmp_path / "logs" / "executor_2.log").write_text(
         "INFO ballista_genomics::indexed_probe: index_build_ms=250 index_rows=9 index_bytes=99\n"
     )
-    assert ballista.log_metrics(mark) == {"broadcast_bytes": 0, "index_build_s": 0.25}
-    assert ballista.log_metrics(ballista.log_mark()) == {"broadcast_bytes": 0}
+    assert ballista.log_metrics(mark) == {"index_build_s": 0.25}
+    assert ballista.log_metrics(ballista.log_mark()) == {}
+
+
+def _fake_version_info(root: Path, profile: str, info: dict) -> None:
+    """A bench_client that answers --version-info with `info`."""
+    binary = root / "target" / profile / "bench_client"
+    binary.parent.mkdir(parents=True, exist_ok=True)
+    binary.write_text(f"#!/bin/sh\necho '{json.dumps(info)}'\n")
+    binary.chmod(0o755)
+
+
+def test_ballista_build_info_reads_version_info(tmp_path, monkeypatch):
+    monkeypatch.setattr(engines, "BALLISTA_DIR", tmp_path)
+    _fake_version_info(tmp_path, "release", {"coitrees_variant": "avx", "ballista": "55.0.0"})
+    assert engines.ballista_build_info("release")["coitrees_variant"] == "avx"
+
+
+@pytest.mark.parametrize("machine, variant, ok", [
+    ("x86_64", "avx", True), ("x86_64", "basic", False), ("x86_64", None, False),
+    ("aarch64", "neon", True), ("aarch64", "basic", False),
+])
+def test_ballista_variant_must_match_the_polars_bio_wheel(tmp_path, monkeypatch, machine, variant, ok):
+    """A RUSTFLAGS in the build environment overrides .cargo/config.toml and silently gives the
+    basic COITree, while the polars-bio wheel uses the SIMD one: such binaries are refused."""
+    monkeypatch.setattr(engines, "BALLISTA_DIR", tmp_path)
+    monkeypatch.setattr(engines.platform, "machine", lambda: machine)
+    _fake_version_info(tmp_path, "debug", {} if variant is None else {"coitrees_variant": variant})
+    if ok:
+        engines.require_ballista_variant("debug")
+    else:
+        with pytest.raises(EngineError, match="COITree variant"):
+            engines.require_ballista_variant("debug")
+
+
+def test_build_configuration_makes_binaries_stale(tmp_path, monkeypatch):
+    """.cargo/config.toml (the target CPU, hence the COITree variant) and rust-toolchain.toml
+    are sources of the binaries."""
+    root = _fake_ballista(tmp_path)
+    monkeypatch.setattr(engines, "BALLISTA_DIR", root)
+    for binary in (root / "target" / "debug").iterdir():
+        _set_mtime(binary, 1_000_000)
+    _set_mtime(root / "src" / "lib.rs", 500_000)
+    for name in (".cargo/config.toml", "rust-toolchain.toml"):
+        path = root / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_text("# build\n")
+        _set_mtime(path, 2_000_000)
+        with pytest.raises(EngineError, match=rf"older than .*{path.name}"):
+            engines.require_ballista_binaries("debug")
+        _set_mtime(path, 500_000)
+    engines.require_ballista_binaries("debug")

@@ -699,6 +699,20 @@ def test_engine_versions_record_algorithm_crate_and_binary_hashes(tmp_path, monk
     assert "ballista_node_sha256" not in orch.engine_versions("release", ballista=False)
 
 
+def test_engine_versions_record_the_ballista_build(tmp_path, monkeypatch):
+    """The settings and the COITree variant the measured bench_client reports (--version-info)."""
+    root = tmp_path / "ballista_genomics"
+    binary = root / "target" / "release" / "bench_client"
+    binary.parent.mkdir(parents=True)
+    binary.write_text("#!/bin/sh\necho '{\"coitrees_variant\": \"avx\", \"coalesce_enabled\": false}'\n")
+    binary.chmod(0o755)
+    monkeypatch.setattr(engines, "BALLISTA_DIR", root)
+    monkeypatch.setattr(orch, "BALLISTA_DIR", root)
+    versions = orch.engine_versions("release", ballista=True)
+    assert versions["ballista_coitrees_variant"] == "avx"
+    assert json.loads(versions["bench_client_version_info"]) == {"coitrees_variant": "avx", "coalesce_enabled": False}
+
+
 def test_engine_versions_without_a_ballista_checkout(tmp_path, monkeypatch):
     """Uninitialized Ballista submodule (no Cargo.lock): a series without Ballista must start,
     and the Ballista versions are "unknown", not a FileNotFoundError."""
@@ -931,6 +945,22 @@ def test_failed_validation_invalidates_measured_runs(tmp_path):
     measured = bad.filter(~pl.col("is_warmup"))
     assert all(r.startswith("validation run invalid: checksum") for r in measured["invalid_reason"])
     assert block(df, "ballista").filter(pl.col("op") != "merge")["valid"].all()
+
+
+def test_configured_skip_writes_one_row_and_runs_nothing(tmp_path):
+    """A `skip` entry of the configuration: the cell is not run (no warm-up, no measured run, no
+    EXPLAIN), it gets one row with the reason, and it is an expected invalid row."""
+    cfg = config(result_mode="a", explain=True,
+                 skip=[{"variant": "ballista", "op": "merge", "reason": "overlap only in this variant"}])
+    factory = make_factory()
+    summary = run(tmp_path, cfg=cfg, factory=factory)
+    df = rows(summary)
+    skipped = block(df, "ballista").filter(pl.col("op") == "merge")
+    assert skipped["invalid_reason"].to_list() == ["skipped by configuration: overlap only in this variant"]
+    assert not any(v == "ballista" and sid == "merge/1" for v, sid, _ in factory.modes)
+    assert block(df, "ballista").filter(pl.col("op") == "overlap")["valid"].all()
+    assert block(df, "polars_bio").filter(pl.col("op") == "merge")["valid"].all()
+    assert summary.ok and summary.failures == []
 
 
 def test_count_runs_with_wrong_rows_are_invalid(tmp_path):
