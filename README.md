@@ -292,7 +292,8 @@ table:
 The rows above are abridged from a smoke series (one run per cell, small data; the P = 1 rows of
 `ballista` and `sail` are left out). They only show the shape of the table and are not results.
 
-- `variant`: `polars_bio`, `ballista` or `sail`.
+- `variant`: `polars_bio`, `ballista`, `ballista_local`, `ballista_right` or `sail` (the Ballista
+  variants of the [index-once series](#index-once-series) differ only in their index settings).
 - `P`: the parallelism. A trailing `*` marks a point whose CPUs include SMT siblings.
 - `n valid`: the number of valid measured runs behind the median. Invalid runs are not counted.
 - `median`, `min`, `max`: `t_total_s` in seconds over the valid runs.
@@ -303,7 +304,7 @@ The rows above are abridged from a smoke series (one run per cell, small data; t
   `skipped: P exceeds available CPUs`, `control drift 12%` or a checksum mismatch.
 
 `summary.csv` has the same data in machine-readable form. `plots/<op>_<pair>.png` shows the median
-time against P for the three engines; hollow markers are SMT points. The raw per-run data
+time against P for every variant of the series; hollow markers are SMT points. The raw per-run data
 (phases, peak memory, `shuffle_bytes`, `broadcast_bytes`, swap counters, invalid reasons) is in
 `runs.parquet`.
 

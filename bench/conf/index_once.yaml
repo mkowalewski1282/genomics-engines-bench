@@ -18,9 +18,11 @@
 # Runs (bench/orchestrator.py, run_block): a block = 2·10 control runs + (1 warm-up + 5 rounds)
 # × its scenarios: 20 + 6·31 = 206 runs for polars_bio, ballista and ballista_local, 20 + 6·6 = 56
 # for ballista_right; 16 blocks = 12·206 + 4·56 = 2696 runs (fewer the cells skipped below), plus
-# 31 reference runs. Run times from the memory trial (P = 8, release binaries): up to ~16 s for
-# overlap 7-8 / 8-7 (warm-up with checksum), ~1-9 s for the rest; at P = 1 polars-bio overlap 7-8
-# takes ~70 s. Expect 5-8 hours, more when blocks are repeated after a control-run drift.
+# 32 reference runs (the 31 scenarios and the control scenario overlap 7-0). Run times from the
+# memory trial (P = 8, release binaries): up to ~16 s for overlap 7-8 / 8-7 (warm-up with
+# checksum), ~1-9 s for the rest; at P = 1 polars-bio overlap 7-8 takes ~70 s. Outside the runs
+# themselves a run costs ~3 s (the settle pause and engine starts; scaling series of 2026-11-18),
+# ~2.3 h in all. Expect about 7-10 hours, more when blocks are repeated after a control-run drift.
 #
 # Memory trial of 2026-11-28 (P = 8, one warm-up and one measured run of 7-8, 8-7, subtract 5-1 and
 # merge 5 per variant, on the 5 GB WSL2 VM): the cells skipped at P = 8 below swapped out

@@ -100,3 +100,15 @@ def test_old_schema_is_rejected(tmp_path):
     (tmp_path / "runs.jsonl").write_text(json.dumps({"n_nodes": 2}) + "\n")
     with pytest.raises(ValueError, match="schema"):
         report.load_runs(tmp_path)
+
+
+def test_every_variant_has_its_own_style():
+    """Every series variant has its own colour and marker in the plots and an entry in the
+    legend (the Ballista variants differ only in their index settings)."""
+    from bench.config import VARIANTS
+    from bench.report import VARIANT_STYLE
+
+    assert set(VARIANTS) <= set(VARIANT_STYLE), set(VARIANTS) - set(VARIANT_STYLE)
+    colors = [VARIANT_STYLE[v][0] for v in VARIANTS]
+    markers = [VARIANT_STYLE[v][1] for v in VARIANTS]
+    assert len(set(colors)) == len(VARIANTS) and len(set(markers)) == len(VARIANTS)
