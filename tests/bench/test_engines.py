@@ -484,10 +484,11 @@ def test_env_records_list_what_the_tool_sets(laptop, tmp_path):
     assert engine("polars_bio", 4, laptop, tmp_path).env_record() == {"POLARS_MAX_THREADS": "4"}
     assert engine("ballista", 4, laptop, tmp_path).env_record() == {
         "BIO_TARGET_PARTITIONS": "4", "BALLISTA_GRPC_MAX_MESSAGE_BYTES": "536870912",
+        "BIO_INDEX_MODE": "shared", "BIO_OVERLAP_INDEX_SIDE": "smaller",
     }
     assert engine("ballista_local", 4, laptop, tmp_path).env_record() == {
         "BIO_TARGET_PARTITIONS": "4", "BALLISTA_GRPC_MAX_MESSAGE_BYTES": "536870912",
-        "BIO_INDEX_MODE": "local",
+        "BIO_INDEX_MODE": "local", "BIO_OVERLAP_INDEX_SIDE": "smaller",
     }
     sail = engine("sail", 4, laptop, tmp_path).env_record()
     assert sail["SAIL_CLUSTER__WORKER_INITIAL_COUNT"] == "4" and sail["POLARS_MAX_THREADS"] == "4"
@@ -523,7 +524,7 @@ def test_variant_env_reaches_cluster_and_client(variant, variable, value, laptop
     finally:
         ballista.stop()
     plain = engine("ballista", 2, laptop, tmp_path)
-    assert variable not in plain.env and variable not in plain.env_record()
+    assert plain.env[variable] != value and plain.env_record()[variable] == plain.env[variable]
 
 
 def test_index_dir_is_shared_and_removed_on_stop(laptop, tmp_path, monkeypatch):

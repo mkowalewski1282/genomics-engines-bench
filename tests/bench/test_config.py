@@ -109,6 +109,7 @@ def test_smoke_config_is_the_full_matrix_on_pair_1_2():
         ({"control_repeats": True}, "control_repeats"),
         ({"explain": "yes"}, "explain: expected true or false"),
         ({"result_mode": "count"}, "result_mode: expected a or full"),
+        ({"result_mode": "a", "warmup": 0}, "result_mode a needs warmup"),
         ({"result_mode": True}, "result_mode: expected a or full"),
         ({"expected_invalid": "all"}, "expected_invalid: expected a list"),
         ({"expected_invalid": [{"scenario": "overlap/1-2"}]}, r"expected_invalid\[0\]: missing keys"),
@@ -151,9 +152,9 @@ def test_ballista_variants_differ_only_by_environment():
     """Index mode local and the index side "always df2" (polars-bio's choice) are environment
     variables of the same Ballista engine."""
     assert VARIANT_ENV == {
-        "ballista": {},
-        "ballista_local": {"BIO_INDEX_MODE": "local"},
-        "ballista_right": {"BIO_OVERLAP_INDEX_SIDE": "right"},
+        "ballista": {"BIO_INDEX_MODE": "shared", "BIO_OVERLAP_INDEX_SIDE": "smaller"},
+        "ballista_local": {"BIO_INDEX_MODE": "local", "BIO_OVERLAP_INDEX_SIDE": "smaller"},
+        "ballista_right": {"BIO_INDEX_MODE": "shared", "BIO_OVERLAP_INDEX_SIDE": "right"},
     }
     cfg = parse(raw(variants=["ballista_right", "ballista_local"], parallelism=[2]))
     assert blocks(cfg) == [Block("ballista_local", 2), Block("ballista_right", 2)]

@@ -29,9 +29,9 @@ VARIANTS = ("polars_bio", "ballista", "ballista_local", "ballista_right", "sail"
 #: input; `ballista_local` - every executor builds the index itself; `ballista_right` - overlap
 #: always indexes df2, as polars-bio does.
 VARIANT_ENV: dict[str, dict[str, str]] = {
-    "ballista": {},
-    "ballista_local": {"BIO_INDEX_MODE": "local"},
-    "ballista_right": {"BIO_OVERLAP_INDEX_SIDE": "right"},
+    "ballista": {"BIO_INDEX_MODE": "shared", "BIO_OVERLAP_INDEX_SIDE": "smaller"},
+    "ballista_local": {"BIO_INDEX_MODE": "local", "BIO_OVERLAP_INDEX_SIDE": "smaller"},
+    "ballista_right": {"BIO_INDEX_MODE": "shared", "BIO_OVERLAP_INDEX_SIDE": "right"},
 }
 #: How the runners deliver the result: "a" (result mode A) - the reference and warm-up runs
 #: report the row count and the checksum, the measured and control runs only the row count (the
@@ -273,6 +273,10 @@ def parse(raw) -> SeriesConfig:
     result_mode = raw["result_mode"]
     if isinstance(result_mode, bool) or result_mode not in RESULT_MODES:
         raise ConfigError(f"result_mode: expected a or full, got {result_mode!r}")
+    if result_mode == "a" and raw["warmup"] == 0:
+        raise ConfigError(
+            "result_mode a needs warmup >= 1: the warm-up runs validate the checksum, the measured runs count rows"
+        )
     return SeriesConfig(
         series=series,
         scenarios=scenarios,

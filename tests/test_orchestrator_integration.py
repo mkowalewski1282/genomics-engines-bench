@@ -45,7 +45,7 @@ def data_root(tmp_path_factory):
 def series(data_root, tmp_path_factory):
     cfg = parse({
         "series": "integration", "scenarios": SCENARIOS, "variants": list(VARIANTS),
-        "parallelism": [1, 2], "repeats": 1, "warmup": 0, "seed": 1, "control_tolerance": 100.0,
+        "parallelism": [1, 2], "repeats": 1, "warmup": 1, "seed": 1, "control_tolerance": 100.0,
         "control": {"op": "overlap", "pair": "1-2"}, "control_repeats": 1,
     })
     summary = orch.run_series(
@@ -59,8 +59,9 @@ def series(data_root, tmp_path_factory):
 def test_every_planned_run_is_recorded(series):
     summary, df = series
     # reference: 5 scenarios (the overlap/1-2 control is among them); blocks: polars-bio, the
-    # three Ballista variants and Sail at P = 1 and 2, each with 2 control runs + 5 scenarios
-    assert df.height == 5 + 10 * (2 + 5)
+    # three Ballista variants and Sail at P = 1 and 2, each with 2 control runs, a warm-up of the
+    # 5 scenarios (validating the checksum) and 5 measured runs
+    assert df.height == 5 + 10 * (2 + 5 + 5)
     assert summary.rows == df.height and not summary.failures
 
 
@@ -156,7 +157,7 @@ def test_main_resolves_relative_data_root(data_root, tmp_path, monkeypatch):
     cfg.write_text(yaml.safe_dump({
         "series": "paths", "scenarios": [{"op": "overlap", "pair": "1-2"}],
         "variants": ["polars_bio"], "parallelism": [1], "repeats": 1, "warmup": 0, "seed": 1,
-        "control_tolerance": 100.0,
+        "control_tolerance": 100.0, "result_mode": "full",
         "control": {"op": "overlap", "pair": "1-2"}, "control_repeats": 1,
     }))
     affinity = os.sched_getaffinity(0)
@@ -198,7 +199,9 @@ def test_result_mode_a_keeps_the_result_with_the_engine(series):
     result mode A carry only the row count; Sail delivers the whole result."""
     _, df = series
     assert df.filter(pl.col("is_reference"))["checksum"].is_not_null().all()
-    measured = df.filter(~pl.col("is_reference") & (pl.col("variant") != "sail"))
+    engines = df.filter(~pl.col("is_reference") & (pl.col("variant") != "sail"))
+    assert engines.filter(pl.col("is_warmup"))["checksum"].is_not_null().all()
+    measured = engines.filter(~pl.col("is_warmup"))
     assert measured["checksum"].is_null().all()
     modes = {json.loads(e)["result_mode"] for e in measured["extra"]}
     assert modes == {"count"}

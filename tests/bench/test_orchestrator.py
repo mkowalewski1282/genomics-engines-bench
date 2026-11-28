@@ -918,6 +918,21 @@ def test_measured_runs_use_count_and_warmup_uses_checksum(tmp_path):
     }
 
 
+def test_failed_validation_invalidates_measured_runs(tmp_path):
+    """Result mode A: the measured runs report rows only, so a wrong result with the right row
+    count is caught by the warm-up (validating) run - and then the block's measured runs of
+    that scenario are invalid too."""
+    def args_for(variant, n, scenario):
+        return ["--checksum", "0x00000000000000bb"] if (variant, scenario.op) == ("ballista", "merge") else []
+
+    df = rows(run(tmp_path, cfg=config(result_mode="a"), factory=make_factory(args_for)))
+    bad = block(df, "ballista").filter(pl.col("op") == "merge")
+    assert bad.height == 3 and not bad["valid"].any()
+    measured = bad.filter(~pl.col("is_warmup"))
+    assert all(r.startswith("validation run invalid: checksum") for r in measured["invalid_reason"])
+    assert block(df, "ballista").filter(pl.col("op") != "merge")["valid"].all()
+
+
 def test_count_runs_with_wrong_rows_are_invalid(tmp_path):
     def args_for(variant, n, scenario):
         return ["--rows", "4"] if (variant, scenario.op) == ("ballista", "merge") else []

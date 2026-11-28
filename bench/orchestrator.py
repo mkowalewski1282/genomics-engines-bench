@@ -457,6 +457,9 @@ class _Series:
         self.record_env("control", control)
         self.record_env(block.label, engine)
         skipped: dict[str, str] = {}
+        # Result mode A: the measured runs report rows only, so a scenario whose validating
+        # (warm-up) run was invalid has its measured runs of the block invalidated too.
+        failed_validation: dict[str, str] = {}
 
         def run(scenario: Scenario, rep: int, *, warmup: bool = False,
                 position: str | None = None) -> dict:
@@ -477,6 +480,14 @@ class _Series:
                     if not is_control:
                         skipped[scenario.id] = measured["invalid_reason"]
                     eng.restart(grace_s=HARD_STOP_GRACE_S)
+            if not is_control and self.cfg.result_mode == "a":
+                if warmup and not measured["valid"]:
+                    failed_validation[scenario.id] = measured["invalid_reason"]
+                elif not warmup and measured["valid"] and scenario.id in failed_validation:
+                    measured = {
+                        **measured, "valid": False,
+                        "invalid_reason": f"validation run invalid: {failed_validation[scenario.id]}",
+                    }
             row = self.row(scenario, variant, p, eng.cpus, rep, attempt, measured, warmup=warmup,
                            control_position=position)
             rows.append(row)
