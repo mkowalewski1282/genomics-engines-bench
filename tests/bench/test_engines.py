@@ -8,6 +8,7 @@ cd engines/ballista-genomics && CARGO_BUILD_JOBS=1 cargo build --bins"""
 from __future__ import annotations
 
 import itertools
+import json
 import os
 import signal
 import socket
@@ -484,6 +485,145 @@ def test_env_records_list_what_the_tool_sets(laptop, tmp_path):
     assert engine("polars_bio", 4, laptop, tmp_path).env_record() == {"POLARS_MAX_THREADS": "4"}
     assert engine("ballista", 4, laptop, tmp_path).env_record() == {
         "BIO_TARGET_PARTITIONS": "4", "BALLISTA_GRPC_MAX_MESSAGE_BYTES": "536870912",
+        "BIO_INDEX_MODE": "shared", "BIO_OVERLAP_INDEX_SIDE": "smaller",
+    }
+    assert engine("ballista_local", 4, laptop, tmp_path).env_record() == {
+        "BIO_TARGET_PARTITIONS": "4", "BALLISTA_GRPC_MAX_MESSAGE_BYTES": "536870912",
+        "BIO_INDEX_MODE": "local", "BIO_OVERLAP_INDEX_SIDE": "smaller",
     }
     sail = engine("sail", 4, laptop, tmp_path).env_record()
     assert sail["SAIL_CLUSTER__WORKER_INITIAL_COUNT"] == "4" and sail["POLARS_MAX_THREADS"] == "4"
+
+
+def _fake_cluster(monkeypatch) -> list[_FakePopen]:
+    spawned: list[_FakePopen] = []
+
+    def popen(argv, **kwargs):
+        spawned.append(_FakePopen(argv, **kwargs))
+        return spawned[-1]
+
+    monkeypatch.setattr(engines, "require_ballista_binaries", lambda profile: None)
+    monkeypatch.setattr(engines.subprocess, "Popen", popen)
+    monkeypatch.setattr(
+        engines, "_registered_executors", lambda port: sum("executor" in p.argv for p in spawned)
+    )
+    return spawned
+
+
+@pytest.mark.parametrize(
+    "variant, variable, value",
+    [("ballista_local", "BIO_INDEX_MODE", "local"), ("ballista_right", "BIO_OVERLAP_INDEX_SIDE", "right")],
+)
+def test_variant_env_reaches_cluster_and_client(variant, variable, value, laptop, tmp_path, monkeypatch):
+    spawned = _fake_cluster(monkeypatch)
+    ballista = engine(variant, 2, laptop, tmp_path)
+    ballista.start()
+    try:
+        assert all(p.env[variable] == value for p in spawned) and len(spawned) == 3
+        assert ballista.command(Scenario("overlap", "1-2")).env[variable] == value
+        assert ballista.env_record()[variable] == value
+    finally:
+        ballista.stop()
+    plain = engine("ballista", 2, laptop, tmp_path)
+    assert plain.env[variable] != value and plain.env_record()[variable] == plain.env[variable]
+
+
+def test_index_dir_is_shared_and_removed_on_stop(laptop, tmp_path, monkeypatch):
+    """BIO_INDEX_DIR: one directory for the scheduler, the executors and the client, inside
+    the block's temporary directory, removed with it when the engine stops."""
+    spawned = _fake_cluster(monkeypatch)
+    ballista = engine("ballista", 2, laptop, tmp_path)
+    ballista.start()
+    try:
+        dirs = {p.env["BIO_INDEX_DIR"] for p in spawned}
+        assert len(dirs) == 1
+        index_dir = Path(dirs.pop())
+        assert ballista.command(Scenario("merge", "1")).env["BIO_INDEX_DIR"] == str(index_dir)
+        assert index_dir.parent == ballista.shuffle_dirs()[0].parent
+        index_dir.mkdir()
+        (index_dir / "index.arrow").write_bytes(b"x")
+    finally:
+        ballista.stop()
+    assert not index_dir.exists()
+
+
+@pytest.mark.parametrize("variant", ["polars_bio", "ballista"])
+def test_result_mode_is_passed_to_the_runner(variant, laptop, tmp_path, monkeypatch):
+    _fake_cluster(monkeypatch)
+    eng = engine(variant, 2, laptop, tmp_path)
+    eng.start()
+    try:
+        assert eng.supports_result_modes
+        full = eng.command(Scenario("merge", "1"))
+        count = eng.command(Scenario("merge", "1"), "count")
+        assert "--result-mode" not in full.argv
+        assert count.argv[-2:] == ["--result-mode", "count"]
+    finally:
+        eng.stop()
+
+
+def test_sail_always_delivers_the_full_result(laptop, tmp_path):
+    sail = engine("sail", 2, laptop, tmp_path)
+    assert not sail.supports_result_modes
+    assert "--result-mode" not in sail.command(Scenario("merge", "1"), "count").argv
+
+
+def test_ballista_log_metrics_include_index_build_time(laptop, tmp_path):
+    ballista = engine("ballista", 2, laptop, tmp_path)
+    (tmp_path / "logs").mkdir()
+    mark = ballista.log_mark()
+    (tmp_path / "logs" / "executor_2.log").write_text(
+        "INFO ballista_genomics::indexed_probe: index_build_ms=250 index_rows=9 index_bytes=99\n"
+    )
+    assert ballista.log_metrics(mark) == {"index_build_s": 0.25}
+    assert ballista.log_metrics(ballista.log_mark()) == {}
+
+
+def _fake_version_info(root: Path, profile: str, info: dict) -> None:
+    """A bench_client that answers --version-info with `info`."""
+    binary = root / "target" / profile / "bench_client"
+    binary.parent.mkdir(parents=True, exist_ok=True)
+    binary.write_text(f"#!/bin/sh\necho '{json.dumps(info)}'\n")
+    binary.chmod(0o755)
+
+
+def test_ballista_build_info_reads_version_info(tmp_path, monkeypatch):
+    monkeypatch.setattr(engines, "BALLISTA_DIR", tmp_path)
+    _fake_version_info(tmp_path, "release", {"coitrees_variant": "avx", "ballista": "55.0.0"})
+    assert engines.ballista_build_info("release")["coitrees_variant"] == "avx"
+
+
+@pytest.mark.parametrize("machine, variant, ok", [
+    ("x86_64", "avx", True), ("x86_64", "basic", False), ("x86_64", None, False),
+    ("aarch64", "neon", True), ("aarch64", "basic", False),
+])
+def test_ballista_variant_must_match_the_polars_bio_wheel(tmp_path, monkeypatch, machine, variant, ok):
+    """A RUSTFLAGS in the build environment overrides .cargo/config.toml and silently gives the
+    basic COITree, while the polars-bio wheel uses the SIMD one: such binaries are refused."""
+    monkeypatch.setattr(engines, "BALLISTA_DIR", tmp_path)
+    monkeypatch.setattr(engines.platform, "machine", lambda: machine)
+    _fake_version_info(tmp_path, "debug", {} if variant is None else {"coitrees_variant": variant})
+    if ok:
+        engines.require_ballista_variant("debug")
+    else:
+        with pytest.raises(EngineError, match="COITree variant"):
+            engines.require_ballista_variant("debug")
+
+
+def test_build_configuration_makes_binaries_stale(tmp_path, monkeypatch):
+    """.cargo/config.toml (the target CPU, hence the COITree variant) and rust-toolchain.toml
+    are sources of the binaries."""
+    root = _fake_ballista(tmp_path)
+    monkeypatch.setattr(engines, "BALLISTA_DIR", root)
+    for binary in (root / "target" / "debug").iterdir():
+        _set_mtime(binary, 1_000_000)
+    _set_mtime(root / "src" / "lib.rs", 500_000)
+    for name in (".cargo/config.toml", "rust-toolchain.toml"):
+        path = root / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_text("# build\n")
+        _set_mtime(path, 2_000_000)
+        with pytest.raises(EngineError, match=rf"older than .*{path.name}"):
+            engines.require_ballista_binaries("debug")
+        _set_mtime(path, 500_000)
+    engines.require_ballista_binaries("debug")

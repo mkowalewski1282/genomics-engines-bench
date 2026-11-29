@@ -110,3 +110,27 @@ def test_control_drift_needs_half_of_the_control_runs_valid():
 def test_swap_in_invalidates_otherwise_good_run():
     assert reasons(pswpin_delta=3) == ["swap: pswpin +3"]
     assert reasons(pswpout_delta=2, pswpin_delta=3) == ["swap: pswpout +2", "swap: pswpin +3"]
+
+
+#: Result mode A, measured run: rows only, the checksum is not computed.
+COUNT = {**GOOD, "checksum": None}
+
+
+def test_count_report_without_checksum_is_valid():
+    assert parse_report(json.dumps(COUNT), result_mode="count") == COUNT
+    assert reasons(report=COUNT) == []
+
+
+def test_count_report_with_wrong_rows_is_invalid():
+    assert reasons(report={**COUNT, "rows": 4}) == ["row count 4 ≠ reference 3"]
+
+
+def test_count_report_must_not_carry_a_checksum():
+    with pytest.raises(ValueError, match="checksum"):
+        parse_report(json.dumps(GOOD), result_mode="count")
+
+
+@pytest.mark.parametrize("mode", ["full", "checksum"])
+def test_full_and_checksum_reports_need_a_checksum(mode):
+    with pytest.raises(ValueError, match="checksum"):
+        parse_report(json.dumps(COUNT), result_mode=mode)

@@ -71,8 +71,8 @@ def test_report_follows_protocol_and_matches_oracle(op, parquet_dirs, parquet_ex
     assert got["rows"] == sum(parquet_expected[op].values())
     assert got["checksum"] == expected_checksum(op, parquet_expected)
     assert got["t_total_s"] > 0 and set(got["phases"]) == {"first_batch_s"}
-    assert set(got["extra"]) == {"target_partitions", "checksum_s"}
-    assert got["extra"]["target_partitions"] == 4
+    assert set(got["extra"]) == {"target_partitions", "checksum_s", "result_mode"}
+    assert got["extra"]["target_partitions"] == 4 and got["extra"]["result_mode"] == "full"
     # The checksum is computed AFTER the clock is stopped.
     assert got["extra"]["checksum_s"] > 0
     assert 0 < got["phases"]["first_batch_s"] <= got["t_total_s"]
@@ -158,3 +158,16 @@ def test_explain_analyze_rejects_conflicting_modes(args):
     r = run_client(args, timeout=30)
     assert r.returncode == 2, f"{args}: exit code {r.returncode}, stderr: {r.stderr}"
     assert r.stdout == ""
+
+
+@pytest.mark.parametrize("mode", ["count", "checksum"])
+def test_result_mode_a_report_is_valid_for_the_harness(mode, parquet_dirs, parquet_expected):
+    """Result mode A: the report passes the harness's validation in its mode and has the rows
+    (and in `checksum` the checksum) of the full result."""
+    from bench.validity import parse_report
+
+    r = run_client([*scenario_args("overlap", *parquet_dirs), "--result-mode", mode])
+    assert r.returncode == 0, r.stderr[-3000:]
+    got = parse_report(r.stdout, mode)
+    assert got["rows"] == sum(parquet_expected["overlap"].values())
+    assert got["checksum"] == (None if mode == "count" else expected_checksum("overlap", parquet_expected))

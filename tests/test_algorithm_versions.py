@@ -1,8 +1,8 @@
 """Ballista and polars-bio compute with the same version of the interval algorithms.
 
 polars-bio is built from datafusion-bio-function-ranges from git (a tag in the polars-bio
-Cargo.toml); Ballista uses a vendored copy of that crate with visibility patches
-(engines/ballista-genomics/vendor/PATCH.md).
+Cargo.toml); Ballista uses a vendored copy of that crate with visibility patches and logic
+patches that change no algorithm (engines/ballista-genomics/vendor/PATCH.md, "LOGIC PATCHES").
 If the versions diverge, an engine comparison mixes the engine effect with the library-version
 effect; for example, upstream fixed single-base intervals in nearest and coverage between 0.18.0
 and 0.22.2."""

@@ -22,6 +22,8 @@ from bench.results import SCHEMA, to_parquet  # noqa: E402
 VARIANT_STYLE = {
     "polars_bio": ("#2a78d6", "o"),
     "ballista": ("#eb6834", "s"),
+    "ballista_local": ("#b8327a", "D"),
+    "ballista_right": ("#8a6a00", "v"),
     "sail": ("#1baf7a", "^"),
 }
 VARIANT_ORDER = list(VARIANT_STYLE)

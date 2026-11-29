@@ -17,7 +17,7 @@ from pathlib import Path
 from bench import metrics
 from bench.config import ConfigError, SeriesConfig
 from bench.cpus import SYSFS_CPU, CpuLayout, TopologyError, control_cpus, max_parallelism, read_layout
-from bench.engines import CONTROL_THREADS, require_ballista_binaries
+from bench.engines import CONTROL_THREADS, require_ballista_binaries, require_ballista_variant, uses_ballista
 
 
 def cpu_layout(sysfs: Path = SYSFS_CPU) -> CpuLayout:
@@ -79,8 +79,9 @@ def run(cfg: SeriesConfig, profile: str, layout: CpuLayout) -> list[int]:
     skipped = check_cpus(cfg, layout)
     check_swap(metrics.swap_used())
     check_tools(cfg.variants)
-    if "ballista" in cfg.variants:
+    if uses_ballista(cfg.variants):
         require_ballista_binaries(profile)
+        require_ballista_variant(profile)
     if skipped:
         print(
             f"warning: P = {', '.join(map(str, skipped))} exceed the {max_parallelism(layout)} CPUs "

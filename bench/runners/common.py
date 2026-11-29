@@ -50,7 +50,20 @@ def require_paths(*paths: Path | None) -> None:
             raise FileNotFoundError(f"missing data: {path}")
 
 
-def report_line(*, rows: int, checksum: str, t_total_s: float, peak_rss_bytes: int,
+#: --result-mode of the runners that support result mode A (as `bench_client --result-mode`):
+#: full - the whole result, checksum after the clock; count - rows only, every batch dropped at
+#: once, checksum null; checksum - rows and the checksum computed while streaming.
+RESULT_MODES = ("full", "count", "checksum")
+
+
+def add_result_mode(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--result-mode", choices=RESULT_MODES, default="full",
+        help="full (default), count or checksum (result mode A)",
+    )
+
+
+def report_line(*, rows: int, checksum: str | None, t_total_s: float, peak_rss_bytes: int,
                 phases: dict | None = None, extra: dict | None = None) -> str:
     return json.dumps({
         "rows": rows,

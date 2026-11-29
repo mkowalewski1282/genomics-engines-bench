@@ -16,16 +16,6 @@ def test_sail_workers_counts_distinct_ids():
     assert logscan.sail_workers("") == 0
 
 
-def test_broadcast_bytes_sums_decoded_payloads():
-    text = (
-        "2026-10-09 INFO ballista_genomics::bio_phys_codec: broadcast payload decoded: 1000 bytes\n"
-        "noise\n"
-        "2026-10-09 INFO ballista_genomics::bio_phys_codec: broadcast payload decoded: 24 bytes\n"
-    )
-    assert logscan.broadcast_bytes(text) == 1024
-    assert logscan.broadcast_bytes("") == 0
-
-
 def test_text_since_reads_only_new_lines(tmp_path):
     log = tmp_path / "engine.log"
     log.write_text("before\n")
@@ -45,3 +35,15 @@ def test_text_since_rereads_a_file_shorter_than_the_mark(tmp_path):
     mark = logscan.mark([log])
     log.write_text("new\n")
     assert logscan.text_since(mark) == "new\n"
+
+
+def test_logscan_reads_index_build_time():
+    """The executor that built the index logs its build time (indexed_probe.rs); with several
+    lines in one run (mode local: one build per executor) the slowest one counts."""
+    text = (
+        "2026-11-28 INFO ballista_genomics::indexed_probe: index_build_ms=120 index_rows=5 index_bytes=640\n"
+        "noise\n"
+        "2026-11-28 INFO ballista_genomics::indexed_probe: index_build_ms=80 index_rows=5 index_bytes=640\n"
+    )
+    assert logscan.index_build_s(text) == 0.12
+    assert logscan.index_build_s("no index line") is None

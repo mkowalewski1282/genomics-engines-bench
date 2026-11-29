@@ -47,9 +47,11 @@ class FakeEngine:
     """Engine without processes: the runner is fake_runner.py with arguments depending on the
     variant and scenario; start, stop and restart go to a shared journal."""
 
-    def __init__(self, variant, parallelism, args_for, log, cpus):
+    def __init__(self, variant, parallelism, args_for, log, cpus, modes):
         self.variant, self.n, self.args_for, self.log = variant, parallelism, args_for, log
-        self.cpus = cpus
+        self.cpus, self.modes = cpus, modes
+        # As the real engines: Sail always delivers the whole result.
+        self.supports_result_modes = variant != "sail"
         self.pids: dict[str, int] = {}
         self.logged: dict = {}
         self.explain_args: list[str] | None = None
@@ -76,11 +78,14 @@ class FakeEngine:
             return ["executor_1"]
         return []
 
-    def command(self, scenario):
+    def command(self, scenario, result_mode="full"):
+        self.modes.append((self.variant, scenario.id, result_mode))
         args = self.args_for(self.variant, self.n, scenario)
+        if result_mode != "full":
+            args = [*args, "--result-mode", result_mode]
         return Command([sys.executable, str(FAKE_RUNNER), *args], dict(os.environ), REPO)
 
-    def explain_command(self, scenario, target):
+    def explain_command(self, scenario, target, result_mode="full"):
         if self.variant != "ballista":
             return None
         args = self.explain_args or ["--write", str(target)]
@@ -101,14 +106,18 @@ class FakeEngine:
 
 def make_factory(args_for=lambda variant, n, scenario: [], customize=None, layout=LAPTOP):
     log: list[tuple] = []
+    modes: list[tuple] = []
 
     def factory(variant, parallelism):
-        engine = FakeEngine(variant, parallelism, args_for, log, fake_cpus(layout, variant, parallelism))
+        engine = FakeEngine(
+            variant, parallelism, args_for, log, fake_cpus(layout, variant, parallelism), modes
+        )
         if customize:
             customize(engine)
         return engine
 
     factory.log = log
+    factory.modes = modes
     return factory
 
 
@@ -139,6 +148,8 @@ def config(**overrides):
         "control_tolerance": 0.5,
         "control": {"op": "overlap", "pair": "1-2"},
         "control_repeats": 1,
+        # The whole result in every run, unless a test is about result mode A.
+        "result_mode": "full",
     }
     raw.update(overrides)
     return parse(raw)
@@ -314,9 +325,9 @@ def test_control_runs_happen_while_the_block_engine_is_stopped(tmp_path):
     def customize(engine):
         original = engine.command
 
-        def command(scenario):
+        def command(scenario, result_mode="full"):
             engine.log.append(("run", engine.variant, engine.n))
-            return original(scenario)
+            return original(scenario, result_mode)
 
         engine.command = command
 
@@ -410,7 +421,7 @@ def test_engine_start_failure_is_reported_and_other_blocks_run(tmp_path):
 def test_interrupt_keeps_finished_rows_and_stops_engine(tmp_path):
     def customize(engine):
         if engine.variant == "ballista":
-            def command(scenario):
+            def command(scenario, result_mode="full"):
                 raise KeyboardInterrupt
             engine.command = command
 
@@ -688,6 +699,20 @@ def test_engine_versions_record_algorithm_crate_and_binary_hashes(tmp_path, monk
     assert "ballista_node_sha256" not in orch.engine_versions("release", ballista=False)
 
 
+def test_engine_versions_record_the_ballista_build(tmp_path, monkeypatch):
+    """The settings and the COITree variant the measured bench_client reports (--version-info)."""
+    root = tmp_path / "ballista_genomics"
+    binary = root / "target" / "release" / "bench_client"
+    binary.parent.mkdir(parents=True)
+    binary.write_text("#!/bin/sh\necho '{\"coitrees_variant\": \"avx\", \"coalesce_enabled\": false}'\n")
+    binary.chmod(0o755)
+    monkeypatch.setattr(engines, "BALLISTA_DIR", root)
+    monkeypatch.setattr(orch, "BALLISTA_DIR", root)
+    versions = orch.engine_versions("release", ballista=True)
+    assert versions["ballista_coitrees_variant"] == "avx"
+    assert json.loads(versions["bench_client_version_info"]) == {"coitrees_variant": "avx", "coalesce_enabled": False}
+
+
 def test_engine_versions_without_a_ballista_checkout(tmp_path, monkeypatch):
     """Uninitialized Ballista submodule (no Cargo.lock): a series without Ballista must start,
     and the Ballista versions are "unknown", not a FileNotFoundError."""
@@ -885,3 +910,77 @@ def test_progress_lines_name_parallelism(tmp_path):
     run(tmp_path, out=lines.append)
     assert any(line.startswith("ballista") and " P=1 " in line for line in lines)
     assert not any(" N=" in line for line in lines)
+
+
+def test_measured_runs_use_count_and_warmup_uses_checksum(tmp_path):
+    """Result mode A: the reference and warm-up runs validate the checksum, the measured and
+    control runs report rows only."""
+    factory = make_factory()
+    summary = run(tmp_path, cfg=config(result_mode="a"), factory=factory)
+    df = rows(summary)
+    assert df["valid"].all() and summary.ok
+    assert df.filter(pl.col("is_reference"))["checksum"].is_not_null().all()
+    for variant in ("polars_bio", "ballista"):
+        b = block(df, variant)
+        assert b.filter(pl.col("is_warmup"))["checksum"].is_not_null().all()
+        assert b.filter(~pl.col("is_warmup"))["checksum"].is_null().all()
+    assert df.filter(pl.col("is_control"))["checksum"].is_null().all()
+    modes = {(variant, mode) for variant, _, mode in factory.modes}
+    assert modes == {
+        ("polars_bio_ref", "checksum"), ("polars_bio", "checksum"), ("polars_bio", "count"),
+        ("ballista", "checksum"), ("ballista", "count"), ("polars_bio_control", "count"),
+    }
+
+
+def test_failed_validation_invalidates_measured_runs(tmp_path):
+    """Result mode A: the measured runs report rows only, so a wrong result with the right row
+    count is caught by the warm-up (validating) run - and then the block's measured runs of
+    that scenario are invalid too."""
+    def args_for(variant, n, scenario):
+        return ["--checksum", "0x00000000000000bb"] if (variant, scenario.op) == ("ballista", "merge") else []
+
+    df = rows(run(tmp_path, cfg=config(result_mode="a"), factory=make_factory(args_for)))
+    bad = block(df, "ballista").filter(pl.col("op") == "merge")
+    assert bad.height == 3 and not bad["valid"].any()
+    measured = bad.filter(~pl.col("is_warmup"))
+    assert all(r.startswith("validation run invalid: checksum") for r in measured["invalid_reason"])
+    assert block(df, "ballista").filter(pl.col("op") != "merge")["valid"].all()
+
+
+def test_configured_skip_writes_one_row_and_runs_nothing(tmp_path):
+    """A `skip` entry of the configuration: the cell is not run (no warm-up, no measured run, no
+    EXPLAIN), it gets one row with the reason, and it is an expected invalid row."""
+    cfg = config(result_mode="a", explain=True,
+                 skip=[{"variant": "ballista", "op": "merge", "reason": "overlap only in this variant"}])
+    factory = make_factory()
+    summary = run(tmp_path, cfg=cfg, factory=factory)
+    df = rows(summary)
+    skipped = block(df, "ballista").filter(pl.col("op") == "merge")
+    assert skipped["invalid_reason"].to_list() == ["skipped by configuration: overlap only in this variant"]
+    assert not any(v == "ballista" and sid == "merge/1" for v, sid, _ in factory.modes)
+    assert block(df, "ballista").filter(pl.col("op") == "overlap")["valid"].all()
+    assert block(df, "polars_bio").filter(pl.col("op") == "merge")["valid"].all()
+    assert summary.ok and summary.failures == []
+
+
+def test_count_runs_with_wrong_rows_are_invalid(tmp_path):
+    def args_for(variant, n, scenario):
+        return ["--rows", "4"] if (variant, scenario.op) == ("ballista", "merge") else []
+
+    bad = rows(run(tmp_path, cfg=config(result_mode="a"), factory=make_factory(args_for)))
+    bad = bad.filter(~pl.col("valid"))
+    assert bad.height == 3 and set(bad["invalid_reason"]) == {"row count 4 ≠ reference 3"}
+
+
+def test_sail_runs_full_in_result_mode_a(tmp_path):
+    factory = make_factory()
+    summary = run(tmp_path, cfg=config(result_mode="a", variants=["sail"]), factory=factory)
+    assert rows(summary)["valid"].all()
+    assert {mode for variant, _, mode in factory.modes if variant == "sail"} == {"full"}
+    assert block(rows(summary), "sail")["checksum"].is_not_null().all()
+
+
+def test_full_series_never_asks_for_another_mode(tmp_path):
+    factory = make_factory()
+    run(tmp_path, cfg=config(result_mode="full"), factory=factory)
+    assert {mode for _, _, mode in factory.modes} == {"full"}

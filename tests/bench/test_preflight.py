@@ -86,3 +86,18 @@ def test_this_machine_fits_the_smallest_series():
     two CPUs outside the system core, so the test is skipped on smaller machines (for example a
     2-vCPU runner, where the series cannot run at all)."""
     assert preflight.check_cpus(config([1]), preflight.cpu_layout()) == []
+
+
+@pytest.mark.parametrize("variant", ["ballista", "ballista_local", "ballista_right"])
+def test_ballista_binaries_and_variant_are_checked_for_every_ballista_variant(tmp_path, monkeypatch, variant):
+    checked = []
+    monkeypatch.setattr(preflight, "check_swap", lambda used: None)
+    monkeypatch.setattr(preflight, "check_tools", lambda variants: None)
+    monkeypatch.setattr(preflight, "require_ballista_binaries", lambda profile: checked.append("binaries"))
+    monkeypatch.setattr(preflight, "require_ballista_variant", lambda profile: checked.append("variant"))
+    cfg = parse({
+        "series": "test", "scenarios": [{"op": "overlap", "pair": "1-2"}],
+        "variants": [variant], "parallelism": [1], "seed": 1,
+    })
+    preflight.run(cfg, "debug", layout(tmp_path, [[0, 1], [2, 3], [4, 5]]))
+    assert checked == ["binaries", "variant"]

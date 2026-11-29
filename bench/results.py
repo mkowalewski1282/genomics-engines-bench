@@ -43,7 +43,7 @@ SCHEMA = {
     "peak_rss_sum": pl.Int64,  # an upper estimate of memory
     "base_rss": pl.Utf8,  # JSON: long-lived process -> RSS right after the peak was reset
     "shuffle_bytes": pl.Int64,
-    "broadcast_bytes": pl.Int64,  # bytes of broadcast payloads (Ballista)
+    "broadcast_bytes": pl.Int64,  # bytes of broadcast payloads (Ballista before index-once; null since)
     "pswpout_delta": pl.Int64,
     "pswpin_delta": pl.Int64,  # recorded, and any swap-in also invalidates the run
 }

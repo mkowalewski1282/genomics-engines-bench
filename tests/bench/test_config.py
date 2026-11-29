@@ -8,7 +8,8 @@ from pathlib import Path
 import pytest
 
 from bench.config import (
-    DEFAULT_PARALLELISM, VARIANTS, Block, ConfigError, Scenario, blocks, check_data, load, parse, round_order,
+    DEFAULT_PARALLELISM, VARIANT_ENV, VARIANTS, Block, ConfigError, Scenario, blocks, check_data, load,
+    parse, round_order,
 )
 from bench.data.datasets import DATASETS
 
@@ -50,6 +51,7 @@ def test_minimal_config_gets_default_values():
     assert cfg.explain is False
     assert cfg.settle_s == 0.0
     assert cfg.expected_invalid == ()
+    assert cfg.result_mode == "a"
 
 
 def test_smoke_config_is_the_full_matrix_on_pair_1_2():
@@ -106,6 +108,9 @@ def test_smoke_config_is_the_full_matrix_on_pair_1_2():
         ({"control_repeats": 0}, "control_repeats"),
         ({"control_repeats": True}, "control_repeats"),
         ({"explain": "yes"}, "explain: expected true or false"),
+        ({"result_mode": "count"}, "result_mode: expected a or full"),
+        ({"result_mode": "a", "warmup": 0}, "result_mode a needs warmup"),
+        ({"result_mode": True}, "result_mode: expected a or full"),
         ({"expected_invalid": "all"}, "expected_invalid: expected a list"),
         ({"expected_invalid": [{"scenario": "overlap/1-2"}]}, r"expected_invalid\[0\]: missing keys"),
         ({"expected_invalid": [{"scenario": "nearest/1-2", "variant": "sail"}]}, "not a scenario of this series"),
@@ -137,10 +142,32 @@ def test_nodes_key_reports_rename():
 def test_blocks_are_variants_times_parallelism():
     """Every variant for every P; variant order fixed (VARIANTS), P ascending."""
     cfg = parse(raw(variants=["sail", "polars_bio", "ballista"], parallelism=_DELETE))
-    assert VARIANTS == ("polars_bio", "ballista", "sail")
-    assert blocks(cfg) == [Block(v, p) for v in VARIANTS for p in (1, 2, 4, 8)]
+    assert VARIANTS == ("polars_bio", "ballista", "ballista_local", "ballista_right", "sail")
+    assert blocks(cfg) == [Block(v, p) for v in ("polars_bio", "ballista", "sail") for p in (1, 2, 4, 8)]
     assert len(blocks(cfg)) == 12
     assert Block("ballista", 4).label == "ballista P=4"
+
+
+def test_ballista_variants_differ_only_by_environment():
+    """Index mode local and the index side "always df2" (polars-bio's choice) are environment
+    variables of the same Ballista engine."""
+    assert VARIANT_ENV == {
+        "ballista": {"BIO_INDEX_MODE": "shared", "BIO_OVERLAP_INDEX_SIDE": "smaller"},
+        "ballista_local": {"BIO_INDEX_MODE": "local", "BIO_OVERLAP_INDEX_SIDE": "smaller"},
+        "ballista_right": {"BIO_INDEX_MODE": "shared", "BIO_OVERLAP_INDEX_SIDE": "right"},
+    }
+    cfg = parse(raw(variants=["ballista_right", "ballista_local"], parallelism=[2]))
+    assert blocks(cfg) == [Block("ballista_local", 2), Block("ballista_right", 2)]
+
+
+def test_unknown_variant_rejected():
+    with pytest.raises(ConfigError, match="variants: unknown"):
+        parse(raw(variants=["ballista_shared"]))
+
+
+def test_result_mode_full_keeps_the_old_measurement():
+    assert parse(raw(result_mode="full")).result_mode == "full"
+    assert parse(raw(result_mode="a")).result_mode == "a"
 
 
 @pytest.mark.parametrize("variant", ["polars_bio_a", "polars_bio_b", "sail_lock", "sail_udtf"])
@@ -239,3 +266,50 @@ def test_settle_s_accepts_non_negative_numbers(value):
 def test_settle_s_rejects_negative_boolean_and_text(value):
     with pytest.raises(ConfigError, match="settle_s"):
         parse(raw(settle_s=value))
+
+
+def test_skip_entries_exclude_cells_of_a_variant():
+    cfg = parse(raw(skip=[
+        {"variant": "ballista", "op": "merge", "reason": "overlap only"},
+        {"variant": "polars_bio", "scenario": "overlap/1-2", "parallelism": 4, "reason": "memory"},
+    ]))
+    merge, overlap = Scenario("merge", "1"), Scenario("overlap", "1-2")
+    assert cfg.skip_reason(merge, Block("ballista", 1)) == "overlap only"
+    assert cfg.skip_reason(overlap, Block("ballista", 1)) is None
+    assert cfg.skip_reason(merge, Block("polars_bio", 1)) is None
+    assert cfg.skip_reason(overlap, Block("polars_bio", 4)) == "memory"
+    assert cfg.skip_reason(overlap, Block("polars_bio", 1)) is None
+
+
+@pytest.mark.parametrize("entry, message", [
+    ({"variant": "ballista", "op": "merge"}, "reason"),
+    ({"variant": "ballista", "op": "merge", "reason": ""}, "reason"),
+    ({"variant": "spark", "op": "merge", "reason": "x"}, "unknown variant"),
+    ({"variant": "ballista", "op": "nearest", "reason": "x"}, "not an operation of this series"),
+    ({"variant": "ballista", "scenario": "merge/9", "reason": "x"}, "not a scenario of this series"),
+    ({"variant": "ballista", "reason": "x"}, "op or scenario"),
+    ({"variant": "ballista", "op": "merge", "scenario": "merge/1", "reason": "x"}, "op or scenario"),
+    ({"variant": "ballista", "op": "merge", "reason": "x", "parallelism": 0}, "parallelism"),
+    ({"variant": "ballista", "op": "merge", "reason": "x", "when": 1}, "unknown keys"),
+])
+def test_invalid_skip_entries_are_rejected(entry, message):
+    with pytest.raises(ConfigError, match=message):
+        parse(raw(skip=[entry]))
+
+
+def test_index_once_config_loads():
+    """The index-once series: 31 scenarios of the polars-bio benchmark, the four variants at
+    P = 1, 2, 4, 8 in result mode A; ballista_right (overlap indexes df2) only for overlap - its
+    other cells are skipped with a reason."""
+    cfg = load(REPO / "bench" / "conf" / "index_once.yaml")
+    pairs = ["1-2", "2-1", "3-7", "7-3", "7-8", "8-7"]
+    want = {f"{op}/{p}" for op in ("overlap", "nearest", "coverage") for p in pairs}
+    want |= {f"subtract/{p}" for p in [*pairs, "5-1"]} | {f"merge/{d}" for d in ("5", "1", "2", "3", "7", "8")}
+    assert len(cfg.scenarios) == 31 and {s.id for s in cfg.scenarios} == want
+    assert cfg.variants == ("polars_bio", "ballista", "ballista_local", "ballista_right")
+    assert cfg.parallelism == (1, 2, 4, 8)
+    assert cfg.result_mode == "a" and cfg.warmup >= 1
+    for p in cfg.parallelism:
+        for s in cfg.scenarios:
+            if s.op != "overlap":
+                assert cfg.skip_reason(s, Block("ballista_right", p)), (s.id, p)

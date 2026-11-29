@@ -40,9 +40,9 @@ pair of datasets (`t_total_s`, from the start of the client to the checked resul
 Two details of the equal-resources rule:
 
 - Ballista runs with `BIO_TARGET_PARTITIONS = max(P, 2)`. The Ballista binaries reject fewer than
-  2 partitions, because DataFusion does not insert hash repartitioning at one partition and the
-  query would run in a single stage without distribution. At P = 1 the only executor therefore
-  computes 2 partitions one after the other on its single CPU.
+  2 partitions (a bound from the plans with a hash shuffle by chromosome; the current plans split
+  the probe input into equal row ranges and would work at 1, but the bound is kept). At P = 1 the
+  only executor therefore computes 2 partitions one after the other on its single CPU.
 - The orchestrator, the Ballista scheduler and the clients (`bench_client`, `bench.runners.sail_runner`)
   run on the system core, so they do not compete with the engine's CPUs.
 
@@ -151,6 +151,10 @@ uv run python -m bench.orchestrator bench/conf/scaling.yaml
 
 # 3. Report: summary.md, summary.csv and plots/ in the series directory.
 uv run python -m bench.report bench/results/scaling/<timestamp>
+
+# 4. Index-once series (see below): polars-bio and three Ballista variants, 31 scenarios.
+uv run python -m bench.orchestrator bench/conf/index_once.yaml
+uv run python -m bench.report bench/results/index_once/<timestamp>
 ```
 
 `./run_series.sh` does all three steps: it prints the checklist, runs the smoke series, stops if
@@ -167,7 +171,34 @@ outputs, where the configuration asks for them), and after `bench.report` also `
 Other series in `bench/conf/`: `control_noise.yaml` (the control run measured 20 times in a row,
 evaluated with `uv run python -m bench.control_noise bench/results/control-noise/<timestamp>`) and
 `broadcast_check.yaml` (nearest and coverage on Ballista at P = 1, 2, 4, 8: completion under the
-512 MiB gRPC message limit, broadcast volume and peak memory).
+512 MiB gRPC message limit and peak memory; written for the in-plan broadcast of the indexed table,
+which ballista-genomics no longer has - task plans carry no data, and `broadcast_bytes` stays null).
+
+### Index-once series
+
+`bench/conf/index_once.yaml` compares polars-bio with ballista-genomics running every operation in
+one stage over P equal row ranges of the probe input, with the index of the other input built
+once per query (the two-phase merge for merge). Scenarios: the operations and pairs of the
+polars-bio benchmark - overlap, nearest and coverage on 1-2, 2-1, 3-7, 7-3, 7-8, 8-7, subtract on
+the same pairs and 5-1, merge on datasets 5, 1, 2, 3, 7, 8 (31 scenarios); P = 1, 2, 4, 8. The
+Ballista variants differ only in the environment of all their processes and of the client
+(`VARIANT_ENV` in `bench/config.py`):
+
+| Variant | `BIO_INDEX_MODE` | `BIO_OVERLAP_INDEX_SIDE` | Meaning |
+|---|---|---|---|
+| `ballista` | `shared` | `smaller` | one task builds the index into a file, every executor maps it; overlap indexes the input with fewer rows |
+| `ballista_local` | `local` | `smaller` | every executor process builds the index itself |
+| `ballista_right` | `shared` | `right` | overlap always indexes df2, as polars-bio does; run for overlap only (the `skip` entries of the configuration give the reason for the other cells) |
+
+The series runs in result mode A: the warm-up run of every scenario in every block checks the row
+count and the checksum against the polars-bio reference, the measured runs only count rows (the
+result stays with the engine), and a scenario whose warm-up run is invalid has its measured runs
+of the block invalidated too. Before the first run the orchestrator checks that `bench_client`
+uses the COITree variant of the polars-bio wheel (`avx` on x86_64): a `RUSTFLAGS` in the build
+environment would override `.cargo/config.toml` and give the slower basic variant. The variant
+and the Ballista settings reported by `bench_client --version-info` are recorded in
+`engine_versions`. A series measured for the thesis follows the [Run protocol](#run-protocol)
+(idle machine, no swap: a run with swap is invalid).
 
 ## Run protocol
 
@@ -261,7 +292,8 @@ table:
 The rows above are abridged from a smoke series (one run per cell, small data; the P = 1 rows of
 `ballista` and `sail` are left out). They only show the shape of the table and are not results.
 
-- `variant`: `polars_bio`, `ballista` or `sail`.
+- `variant`: `polars_bio`, `ballista`, `ballista_local`, `ballista_right` or `sail` (the Ballista
+  variants of the [index-once series](#index-once-series) differ only in their index settings).
 - `P`: the parallelism. A trailing `*` marks a point whose CPUs include SMT siblings.
 - `n valid`: the number of valid measured runs behind the median. Invalid runs are not counted.
 - `median`, `min`, `max`: `t_total_s` in seconds over the valid runs.
@@ -272,7 +304,7 @@ The rows above are abridged from a smoke series (one run per cell, small data; t
   `skipped: P exceeds available CPUs`, `control drift 12%` or a checksum mismatch.
 
 `summary.csv` has the same data in machine-readable form. `plots/<op>_<pair>.png` shows the median
-time against P for the three engines; hollow markers are SMT points. The raw per-run data
+time against P for every variant of the series; hollow markers are SMT points. The raw per-run data
 (phases, peak memory, `shuffle_bytes`, `broadcast_bytes`, swap counters, invalid reasons) is in
 `runs.parquet`.
 
@@ -288,14 +320,14 @@ time against P for the three engines; hollow markers are SMT points. The raw per
 - **Local mode only.** Everything runs on one machine; there is no network between nodes.
 - **SMT at P = 8 on a 6-core laptop.** Three of the eight CPUs are second threads of cores that
   already run another CPU of the block. Such points are marked in the tables and plots.
-- **A separate build-side stage in Ballista overlap.** Ballista overlap scans the second table of
-  the pair (the join's build side) in a separate stage, and every join task reads all of it
-  through a shuffle: the `CollectLeft` join needs the whole build side in every task, and
-  Ballista 55's adaptive planner turns the `CoalescePartitionsExec` in front of it into a stage
-  boundary (see section 6.1 of
-  [ballista-genomics/TECHNICAL.md](https://github.com/mkowalewski1282/ballista-genomics/blob/main/TECHNICAL.md#61-overlap)).
-- **Byte counters.** `shuffle_bytes` and `broadcast_bytes` follow Ballista 55's per-task encoding
-  of the plan, so they are not comparable with counters of older Ballista versions.
+- **Ballista builds the index in the measured time.** Every Ballista query builds its index (one
+  build per query in `ballista`, one per executor in `ballista_local`); `extra.index_build_s` is
+  the longest build of the run, in mode `shared` including writing and mapping the index file.
+  See "Index once" in
+  [ballista-genomics/TECHNICAL.md](https://github.com/mkowalewski1282/ballista-genomics/blob/main/TECHNICAL.md#index-once).
+- **Byte counters.** `shuffle_bytes` follows Ballista 55's per-task encoding of the plan, so it is
+  not comparable with counters of older Ballista versions; `broadcast_bytes` is null since
+  task plans carry no data.
 - **Two partitions at Ballista P = 1.** Ballista needs at least 2 partitions, so P = 1 is "2
   partitions on one CPU", see [What it measures](#what-it-measures).
 

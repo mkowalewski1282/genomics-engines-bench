@@ -18,3 +18,5 @@ explain: true
 seed: 20261001
 # Pause before every run: lets WSL2 return memory to the host, which reduces control-run noise.
 settle_s: 3.0
+# Every run delivers and checks the whole result (no warm-up to validate result mode A).
+result_mode: full

@@ -21,8 +21,23 @@ from bench.ops import OPS, UNARY_OPS
 #: Series variants — compared at equal resources P: polars_bio — one process with P threads on
 #: P CPUs; ballista — P executors with 1 slot each, every one on a single CPU; sail — one server
 #: process with P workers of 1 slot each on P CPUs (applyInArrow with a pool of polars-bio
-#: contexts).
-VARIANTS = ("polars_bio", "ballista", "sail")
+#: contexts). ballista_local and ballista_right are the same Ballista engine with a different
+#: environment of all its processes and of the client (VARIANT_ENV).
+VARIANTS = ("polars_bio", "ballista", "ballista_local", "ballista_right", "sail")
+#: Environment of the Ballista variants (engines/ballista-genomics, src/dist_options.rs):
+#: `ballista` - the index is built once and shared through a file, overlap indexes the smaller
+#: input; `ballista_local` - every executor builds the index itself; `ballista_right` - overlap
+#: always indexes df2, as polars-bio does.
+VARIANT_ENV: dict[str, dict[str, str]] = {
+    "ballista": {"BIO_INDEX_MODE": "shared", "BIO_OVERLAP_INDEX_SIDE": "smaller"},
+    "ballista_local": {"BIO_INDEX_MODE": "local", "BIO_OVERLAP_INDEX_SIDE": "smaller"},
+    "ballista_right": {"BIO_INDEX_MODE": "shared", "BIO_OVERLAP_INDEX_SIDE": "right"},
+}
+#: How the runners deliver the result: "a" (result mode A) - the reference and warm-up runs
+#: report the row count and the checksum, the measured and control runs only the row count (the
+#: result stays with the engine); "full" - every run delivers the whole result and its checksum,
+#: as in the series before result mode A. Sail always delivers the whole result.
+RESULT_MODES = ("a", "full")
 #: Values of P of the default series; a P larger than the number of CPUs outside the system core
 #: is skipped by the orchestrator with a stated reason (bench/cpus.py).
 DEFAULT_PARALLELISM = (1, 2, 4, 8)
@@ -31,10 +46,12 @@ DEFAULT_PARALLELISM = (1, 2, 4, 8)
 #: threshold), executed 10 times at the start and at the end of a block.
 #: explain: an extra EXPLAIN ANALYZE run of every scenario in Ballista blocks.
 #: settle_s: pause before every run, in seconds (0 = none; the reason is in orchestrator.measure).
+#: result_mode: "a" (see RESULT_MODES).
 DEFAULTS = {
     "repeats": 5, "warmup": 1, "timeout_s": 1200, "control_tolerance": 0.10,
     "control": {"op": "overlap", "pair": "7-0"}, "control_repeats": 10, "explain": False,
     "expected_invalid": [], "settle_s": 0.0, "parallelism": list(DEFAULT_PARALLELISM),
+    "result_mode": "a", "skip": [],
 }
 _REQUIRED = ("series", "scenarios", "variants", "seed")
 #: Keys that were renamed — an error naming the new key instead of a generic "unknown keys".
@@ -92,6 +109,26 @@ class ExpectedInvalid:
 
 
 @dataclass(frozen=True)
+class Skip:
+    """Cells of the matrix that are not run: a variant's scenarios (all of an operation, or one
+    scenario) at every P or at one P. Each skipped cell gets one result row with the reason."""
+
+    variant: str
+    reason: str
+    op: str | None = None
+    scenario: str | None = None
+    #: P of the block; None - any.
+    parallelism: int | None = None
+
+    def matches(self, scenario: Scenario, block: Block) -> bool:
+        return (
+            block.variant == self.variant
+            and (self.parallelism is None or block.parallelism == self.parallelism)
+            and (scenario.op == self.op if self.op is not None else scenario.id == self.scenario)
+        )
+
+
+@dataclass(frozen=True)
 class SeriesConfig:
     series: str
     scenarios: tuple[Scenario, ...]
@@ -107,6 +144,20 @@ class SeriesConfig:
     control_repeats: int
     explain: bool
     expected_invalid: tuple[ExpectedInvalid, ...]
+    result_mode: str = "a"
+    skip: tuple[Skip, ...] = ()
+
+    def skip_reason(self, scenario: Scenario, block: Block) -> str | None:
+        """The reason the cell (scenario, block) is not run, or None."""
+        return next((s.reason for s in self.skip if s.matches(scenario, block)), None)
+
+    def run_mode(self, *, validating: bool) -> str:
+        """The runner's --result-mode for a run: validating runs (reference, warm-up) check the
+        checksum, measured and control runs count rows; a "full" series always delivers the
+        whole result."""
+        if self.result_mode == "full":
+            return "full"
+        return "checksum" if validating else "count"
 
 
 def _int(raw: dict, key: str, minimum: int) -> int:
@@ -178,6 +229,7 @@ def _scenario(item, where: str) -> Scenario:
 
 
 _EXPECTED_KEYS = {"scenario", "variant", "parallelism", "reason"}
+_SKIP_KEYS = {"variant", "op", "scenario", "parallelism", "reason"}
 
 
 def _expected_invalid(raw_list, scenario_ids: set[str]) -> tuple[ExpectedInvalid, ...]:
@@ -206,6 +258,36 @@ def _expected_invalid(raw_list, scenario_ids: set[str]) -> tuple[ExpectedInvalid
         if reason is not None and not isinstance(reason, str):
             raise ConfigError(f"{where}: reason must be text, got {reason!r}")
         out.append(ExpectedInvalid(item["scenario"], item["variant"], parallelism, reason))
+    return tuple(out)
+
+
+def _skip(raw_list, scenarios: tuple[Scenario, ...]) -> tuple[Skip, ...]:
+    if not isinstance(raw_list, list):
+        raise ConfigError(f"skip: expected a list, got {raw_list!r}")
+    ops, ids = {s.op for s in scenarios}, {s.id for s in scenarios}
+    out = []
+    for i, item in enumerate(raw_list):
+        where = f"skip[{i}]"
+        if not isinstance(item, dict):
+            raise ConfigError(f"{where}: expected a mapping, got {item!r}")
+        unknown = set(item) - _SKIP_KEYS
+        if unknown:
+            raise ConfigError(f"{where}: unknown keys {sorted(unknown)}")
+        if item.get("variant") not in VARIANTS:
+            raise ConfigError(f"{where}: unknown variant {item.get('variant')!r}")
+        reason = item.get("reason")
+        if not isinstance(reason, str) or not reason.strip():
+            raise ConfigError(f"{where}: a reason (text) is required")
+        if ("op" in item) == ("scenario" in item):
+            raise ConfigError(f"{where}: give either op or scenario")
+        if "op" in item and item["op"] not in ops:
+            raise ConfigError(f"{where}: {item['op']!r} is not an operation of this series")
+        if "scenario" in item and item["scenario"] not in ids:
+            raise ConfigError(f"{where}: {item['scenario']!r} is not a scenario of this series")
+        parallelism = item.get("parallelism")
+        if parallelism is not None and not _is_parallelism(parallelism):
+            raise ConfigError(f"{where}: parallelism must be an integer ≥ 1, got {parallelism!r}")
+        out.append(Skip(item["variant"], reason, item.get("op"), item.get("scenario"), parallelism))
     return tuple(out)
 
 
@@ -244,6 +326,13 @@ def parse(raw) -> SeriesConfig:
         raise ConfigError(f"explain: expected true or false, got {explain!r}")
     control = _scenario(raw["control"], "control")
     expected_invalid = _expected_invalid(raw["expected_invalid"], {*ids, control.id})
+    result_mode = raw["result_mode"]
+    if isinstance(result_mode, bool) or result_mode not in RESULT_MODES:
+        raise ConfigError(f"result_mode: expected a or full, got {result_mode!r}")
+    if result_mode == "a" and raw["warmup"] == 0:
+        raise ConfigError(
+            "result_mode a needs warmup >= 1: the warm-up runs validate the checksum, the measured runs count rows"
+        )
     return SeriesConfig(
         series=series,
         scenarios=scenarios,
@@ -259,6 +348,8 @@ def parse(raw) -> SeriesConfig:
         control_repeats=_int(raw, "control_repeats", 1),
         explain=explain,
         expected_invalid=expected_invalid,
+        result_mode=result_mode,
+        skip=_skip(raw["skip"], scenarios),
     )
 
 

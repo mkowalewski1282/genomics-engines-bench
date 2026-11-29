@@ -1,6 +1,7 @@
 """The orchestrator on real engines and a test dataset in the databio-8p layout (pair 1-2,
-dataset 1): all variants, P = 1 and 2, one run each; block CPUs from this machine's layout
-(bench/cpus.py).
+dataset 1): all variants, P = 1 and 2, one run each, result mode A (the default: the reference
+validates the checksum, measured and control runs report rows only; Sail always delivers the
+whole result); block CPUs from this machine's layout (bench/cpus.py).
 
 Reference result: polars-bio on 1 partition. With polars-bio 0.36 all runs are expected to be
 valid, including polars-bio on multiple partitions, which in 0.28 computed merge and subtract
@@ -44,7 +45,7 @@ def data_root(tmp_path_factory):
 def series(data_root, tmp_path_factory):
     cfg = parse({
         "series": "integration", "scenarios": SCENARIOS, "variants": list(VARIANTS),
-        "parallelism": [1, 2], "repeats": 1, "warmup": 0, "seed": 1, "control_tolerance": 100.0,
+        "parallelism": [1, 2], "repeats": 1, "warmup": 1, "seed": 1, "control_tolerance": 100.0,
         "control": {"op": "overlap", "pair": "1-2"}, "control_repeats": 1,
     })
     summary = orch.run_series(
@@ -57,9 +58,10 @@ def series(data_root, tmp_path_factory):
 @pytest.mark.parallelism(2)
 def test_every_planned_run_is_recorded(series):
     summary, df = series
-    # reference: 5 scenarios (the overlap/1-2 control is among them); blocks: polars-bio, Ballista
-    # and Sail at P = 1 and 2, each with 2 control runs + 5 scenarios
-    assert df.height == 5 + 6 * (2 + 5)
+    # reference: 5 scenarios (the overlap/1-2 control is among them); blocks: polars-bio, the
+    # three Ballista variants and Sail at P = 1 and 2, each with 2 control runs, a warm-up of the
+    # 5 scenarios (validating the checksum) and 5 measured runs
+    assert df.height == 5 + 10 * (2 + 5 + 5)
     assert summary.rows == df.height and not summary.failures
 
 
@@ -77,7 +79,8 @@ def test_rows_record_parallelism_cpus_and_smt(series):
     layout = read_layout()
     assert set(zip(df["variant"], df["parallelism"])) == {
         (REFERENCE_VARIANT, 1), (CONTROL_VARIANT, 2), ("polars_bio", 1), ("polars_bio", 2),
-        ("ballista", 1), ("ballista", 2), ("sail", 1), ("sail", 2),
+        ("ballista", 1), ("ballista", 2), ("ballista_local", 1), ("ballista_local", 2),
+        ("ballista_right", 1), ("ballista_right", 2), ("sail", 1), ("sail", 2),
     }
     for row in df.iter_rows(named=True):
         if row["variant"] == CONTROL_VARIANT:
@@ -99,15 +102,21 @@ def test_partitions_follow_variant_and_parallelism(series):
     assert partitions == {
         (REFERENCE_VARIANT, 1): {1}, (CONTROL_VARIANT, 2): {2}, ("polars_bio", 1): {1},
         ("polars_bio", 2): {2}, ("ballista", 1): {2}, ("ballista", 2): {2},
+        ("ballista_local", 1): {2}, ("ballista_local", 2): {2},
+        ("ballista_right", 1): {2}, ("ballista_right", 2): {2},
     }
 
 
 @pytest.mark.parallelism(2)
 def test_every_runner_reports_checksum_time_and_first_batch(series):
     """The checksum cost depends on the engine (Python or Rust); every runner reports it
-    separately from t_total_s; the phase up to the first batch fits within t_total_s."""
+    separately from t_total_s - in result mode A it is 0 (the checksum, if any, is computed
+    inside the timing), with the whole result (Sail) it is positive; the phase up to the first
+    batch fits within t_total_s."""
     _, df = series
-    assert all(json.loads(e)["checksum_s"] > 0 for e in df["extra"])
+    assert all(json.loads(e)["checksum_s"] >= 0 for e in df["extra"])
+    sail = df.filter(pl.col("variant") == "sail")
+    assert all(json.loads(e)["checksum_s"] > 0 for e in sail["extra"])
     first = [json.loads(p)["first_batch_s"] for p in df["phases"]]
     assert all(0 <= f <= t for f, t in zip(first, df["t_total_s"]))
 
@@ -128,10 +137,18 @@ def test_memory_is_measured_per_process(series):
 
 @pytest.mark.parallelism(2)
 def test_ballista_shuffle_volume_is_measured(series):
+    """The stage files of every Ballista run are measured. Subtract's only stage writes one result
+    row per task (mode A); merge also exchanges its partial results, so it writes more."""
     _, df = series
-    ballista = df.filter(pl.col("variant") == "ballista")
-    assert (ballista.filter(pl.col("op").is_in(["merge", "subtract"]))["shuffle_bytes"] > 0).all()
-    assert df.filter(pl.col("variant") != "ballista")["shuffle_bytes"].is_null().all()
+    is_ballista = pl.col("variant").str.starts_with("ballista")
+    ballista = df.filter(is_ballista & ~pl.col("is_reference") & ~pl.col("is_control"))
+    assert (ballista["shuffle_bytes"] > 0).all()
+    for (variant, p), cell in ballista.group_by(["variant", "parallelism"]):
+        merge = cell.filter(pl.col("op") == "merge")["shuffle_bytes"]
+        subtract = cell.filter(pl.col("op") == "subtract")["shuffle_bytes"]
+        if len(merge) and len(subtract):
+            assert merge.min() > subtract.max(), (variant, p, merge.to_list(), subtract.to_list())
+    assert df.filter(~is_ballista)["shuffle_bytes"].is_null().all()
 
 
 @pytest.mark.parallelism(1)
@@ -147,7 +164,7 @@ def test_main_resolves_relative_data_root(data_root, tmp_path, monkeypatch):
     cfg.write_text(yaml.safe_dump({
         "series": "paths", "scenarios": [{"op": "overlap", "pair": "1-2"}],
         "variants": ["polars_bio"], "parallelism": [1], "repeats": 1, "warmup": 0, "seed": 1,
-        "control_tolerance": 100.0,
+        "control_tolerance": 100.0, "result_mode": "full",
         "control": {"op": "overlap", "pair": "1-2"}, "control_repeats": 1,
     }))
     affinity = os.sched_getaffinity(0)
@@ -173,10 +190,28 @@ def test_sail_reports_workers_and_phases(series):
 
 
 @pytest.mark.parallelism(2)
-def test_ballista_broadcast_volume_is_measured(series):
+def test_ballista_index_build_is_measured(series):
+    """Ballista builds an index in every run of overlap, nearest and coverage (a new query) and
+    logs its build time (`extra.index_build_s`). No table travels in a task plan any more, so
+    nothing measures a broadcast (`broadcast_bytes` stays null)."""
     _, df = series
-    ballista = df.filter((pl.col("variant") == "ballista") & ~pl.col("is_reference"))
-    broadcast = ballista.filter(pl.col("op").is_in(["nearest", "coverage"]))
-    assert (broadcast["broadcast_bytes"] > 0).all()
-    assert (ballista.filter(~pl.col("op").is_in(["nearest", "coverage"]))["broadcast_bytes"] == 0).all()
-    assert df.filter(pl.col("variant") != "ballista")["broadcast_bytes"].is_null().all()
+    is_ballista = pl.col("variant").str.starts_with("ballista")
+    ballista = df.filter(is_ballista & ~pl.col("is_reference") & ~pl.col("is_control"))
+    indexed = ballista.filter(pl.col("op").is_in(["overlap", "nearest", "coverage"]))
+    assert all(json.loads(e)["index_build_s"] >= 0 for e in indexed["extra"])
+    assert df["broadcast_bytes"].is_null().all()
+
+
+@pytest.mark.parallelism(2)
+def test_result_mode_a_keeps_the_result_with_the_engine(series):
+    """The reference carries the checksum; the measured and control runs of the engines with
+    result mode A carry only the row count; Sail delivers the whole result."""
+    _, df = series
+    assert df.filter(pl.col("is_reference"))["checksum"].is_not_null().all()
+    engines = df.filter(~pl.col("is_reference") & (pl.col("variant") != "sail"))
+    assert engines.filter(pl.col("is_warmup"))["checksum"].is_not_null().all()
+    measured = engines.filter(~pl.col("is_warmup"))
+    assert measured["checksum"].is_null().all()
+    modes = {json.loads(e)["result_mode"] for e in measured["extra"]}
+    assert modes == {"count"}
+    assert df.filter(pl.col("variant") == "sail")["checksum"].is_not_null().all()

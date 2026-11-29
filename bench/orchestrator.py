@@ -38,7 +38,7 @@ from bench.cpus import CpuLayout, max_parallelism, read_layout, uses_smt
 from bench.data.datasets import data_dir
 from bench.engines import (
     BALLISTA_DIR, CONTROL_THREADS, CONTROL_VARIANT, PROFILES, REFERENCE_VARIANT, REPO, Command,
-    ballista_binary, make_engine,
+    ballista_binary, ballista_build_info, make_engine, uses_ballista,
 )
 from bench.procutil import EngineError
 from bench.results import ResultsWriter, to_parquet
@@ -57,6 +57,8 @@ HARD_STOP_GRACE_S = 3.0
 #: Reason in the rows of a block whose P exceeds the number of CPUs outside the system core —
 #: these rows are expected: the series goes on and passes, and the report shows the gap.
 SKIPPED_P_REASON = "skipped: P exceeds available CPUs"
+#: Prefix of the reason of a cell the configuration skips (`skip`, bench/config.py).
+SKIPPED_BY_CONFIG = "skipped by configuration: "
 
 _METRIC_KEYS = (
     "valid", "invalid_reason", "rows", "checksum", "t_total_s", "wall_s", "phases", "extra",
@@ -199,7 +201,18 @@ def engine_versions(profile: str, *, ballista: bool) -> dict[str, str]:
             versions[f"{name}_sha256"] = (
                 hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else "missing"
             )
+        try:
+            info = ballista_build_info(profile)
+        except (OSError, EngineError, ValueError, subprocess.SubprocessError) as e:
+            info = {"error": str(e)[:200]}
+        versions["ballista_coitrees_variant"] = str(info.get("coitrees_variant", "unknown"))
+        versions["bench_client_version_info"] = json.dumps(info, sort_keys=True)
     return versions
+
+
+def _engine_mode(engine, result_mode: str) -> str:
+    """The result mode an engine can run: Sail always delivers the whole result."""
+    return result_mode if engine.supports_result_modes else "full"
 
 
 def _skipped(reason: str) -> dict:
@@ -250,7 +263,7 @@ class _Series:
         self.env_records: dict[str, dict[str, str]] = {}
         self.failed_logs = 0
         self.git_commit = git_commit()
-        self.versions = json.dumps(engine_versions(profile, ballista="ballista" in cfg.variants))
+        self.versions = json.dumps(engine_versions(profile, ballista=uses_ballista(cfg.variants)))
 
     def record_env(self, label: str, engine) -> None:
         """Environment variables set by the tool for a block → the series' env.json."""
@@ -291,7 +304,8 @@ class _Series:
             if row["valid"]:
                 continue
             self.summary.invalid += 1
-            if row["invalid_reason"] == SKIPPED_P_REASON or any(
+            reason = row["invalid_reason"] or ""
+            if reason == SKIPPED_P_REASON or reason.startswith(SKIPPED_BY_CONFIG) or any(
                 e.matches(row) for e in self.cfg.expected_invalid
             ):
                 self.summary.expected += 1
@@ -323,7 +337,9 @@ class _Series:
                 continue
             target = (self.directory / "explain" / f"{block.variant}-p{block.parallelism}"
                       / f"{scenario.id.replace('/', '_')}.txt")
-            command = engine.explain_command(scenario, target)
+            command = engine.explain_command(
+                scenario, target, _engine_mode(engine, self.cfg.run_mode(validating=False))
+            )
             if command is None:
                 return
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -339,9 +355,11 @@ class _Series:
                 engine.restart(grace_s=HARD_STOP_GRACE_S)
 
     def measure(self, engine, scenario: Scenario, expected: Expected | None,
-                label: str) -> tuple[dict, bool]:
-        """One run with metrics. The second element: whether the engine must be restarted (the
+                label: str, result_mode: str = "full") -> tuple[dict, bool]:
+        """One run with metrics, the runner asked for `result_mode` (an engine without result
+        mode A gets `full`). The second element: whether the engine must be restarted (the
         runner was killed or an engine process died)."""
+        result_mode = _engine_mode(engine, result_mode)
         # WSL2: memory freed by the previous run returns to the host after ~2 s, so runs started
         # at different intervals alternately hit warm and cold pages. The pause gives every run
         # the same starting state; outside WSL, a noise study decides whether it is needed.
@@ -360,15 +378,15 @@ class _Series:
         swap_before, swap_in_before = self.probe.pswpout(), self.probe.pswpin()
         mark = engine.log_mark()
         outcome = execute(
-            engine.command(scenario), timeout_s=self.cfg.timeout_s, mem_floor=self.mem_floor,
-            probe=self.probe, scratch=self.scratch, dead=engine.dead,
+            engine.command(scenario, result_mode), timeout_s=self.cfg.timeout_s,
+            mem_floor=self.mem_floor, probe=self.probe, scratch=self.scratch, dead=engine.dead,
         )
         swap_delta = self.probe.pswpout() - swap_before
         swap_in_delta = self.probe.pswpin() - swap_in_before
         report = report_error = None
         if outcome.killed is None and outcome.returncode == 0:
             try:
-                report = parse_report(outcome.stdout)
+                report = parse_report(outcome.stdout, result_mode)
             except ValueError as e:
                 report_error = str(e)
         reasons = invalid_reasons(
@@ -421,7 +439,10 @@ class _Series:
         try:
             for scenario in dict.fromkeys([*self.cfg.scenarios, self.cfg.control]):
                 self.out(_start_line(REFERENCE_VARIANT, 1, "reference", scenario.id))
-                measured, _ = self.measure(engine, scenario, None, f"{REFERENCE_VARIANT}-p1")
+                measured, _ = self.measure(
+                    engine, scenario, None, f"{REFERENCE_VARIANT}-p1",
+                    self.cfg.run_mode(validating=True),
+                )
                 row = self.row(scenario, REFERENCE_VARIANT, 1, engine.cpus, 0, 1, measured, reference=True)
                 self.write([row])
                 self.out(_progress(row))
@@ -445,6 +466,16 @@ class _Series:
         self.record_env("control", control)
         self.record_env(block.label, engine)
         skipped: dict[str, str] = {}
+        # Cells the configuration skips: one row each, never run (not in the warm-up, the rounds
+        # or the EXPLAIN pass).
+        configured = {s.id: r for s in self.cfg.scenarios if (r := self.cfg.skip_reason(s, block))}
+        for scenario in self.cfg.scenarios:
+            if scenario.id in configured:
+                rows.append(self.row(scenario, block.variant, block.parallelism, None, 0, attempt,
+                                     _skipped(SKIPPED_BY_CONFIG + configured[scenario.id])))
+        # Result mode A: the measured runs report rows only, so a scenario whose validating
+        # (warm-up) run was invalid has its measured runs of the block invalidated too.
+        failed_validation: dict[str, str] = {}
 
         def run(scenario: Scenario, rep: int, *, warmup: bool = False,
                 position: str | None = None) -> dict:
@@ -457,11 +488,22 @@ class _Series:
                 measured = _skipped(f"skipped: {skipped[scenario.id]}")
             else:
                 self.out(_start_line(variant, p, _kind(position=position, warmup=warmup, rep=rep), scenario.id))
-                measured, restart = self.measure(eng, scenario, expected[scenario.id], f"{variant}-p{p}")
+                measured, restart = self.measure(
+                    eng, scenario, expected[scenario.id], f"{variant}-p{p}",
+                    self.cfg.run_mode(validating=warmup),
+                )
                 if restart:
                     if not is_control:
                         skipped[scenario.id] = measured["invalid_reason"]
                     eng.restart(grace_s=HARD_STOP_GRACE_S)
+            if not is_control and self.cfg.result_mode == "a":
+                if warmup and not measured["valid"]:
+                    failed_validation[scenario.id] = measured["invalid_reason"]
+                elif not warmup and measured["valid"] and scenario.id in failed_validation:
+                    measured = {
+                        **measured, "valid": False,
+                        "invalid_reason": f"validation run invalid: {failed_validation[scenario.id]}",
+                    }
             row = self.row(scenario, variant, p, eng.cpus, rep, attempt, measured, warmup=warmup,
                            control_position=position)
             rows.append(row)
@@ -482,12 +524,14 @@ class _Series:
         try:
             for w in range(1, self.cfg.warmup + 1):
                 for scenario in round_order(self.cfg, block, f"warmup-{w}"):
-                    run(scenario, 0, warmup=True)
+                    if scenario.id not in configured:
+                        run(scenario, 0, warmup=True)
             for r in range(1, self.cfg.repeats + 1):
                 for scenario in round_order(self.cfg, block, str(r)):
-                    run(scenario, r)
+                    if scenario.id not in configured:
+                        run(scenario, r)
             if self.cfg.explain:
-                self.explain_pass(engine, block, skipped)
+                self.explain_pass(engine, block, {**skipped, **configured})
         finally:
             engine.stop()
         end = controls("end")
