@@ -226,6 +226,25 @@ the cost of Python. The flight variants
 need `result_mode: a` (a "full" series is a configuration error), and have no EXPLAIN ANALYZE pass
 (their plan is that of `ballista` but for its top node).
 
+### Result-delivery series
+
+`bench/conf/result_delivery.yaml` runs the 31 scenarios of the index-once series with
+`polars_bio`, `ballista` (result mode A), `ballista_flight_py` and `ballista_flight_rs` at
+P = 1, 2, 4, 8 (polars-bio overlap 7-8 at P = 8 is skipped, as in index_once). `polars_bio`
+against `ballista_flight_py` compares "compute and deliver every row to Python" on both sides;
+`ballista_flight_rs` shows the engine and the transport without Python; a flight variant minus
+`ballista` is the cost of delivery. About 3300 runs, 5-6 hours (index_once: 2808 runs in
+3 h 44 min). Before it, a short run of the flight variants on the largest result and on empty
+partitions (`bench/conf/result_delivery_smoke.yaml`, 10-15 minutes) checks that every run is
+valid and nothing swaps. Both follow the [Run protocol](#run-protocol), with release binaries:
+
+```bash
+cd engines/ballista-genomics && CARGO_BUILD_JOBS=1 cargo build --release --bins && cd ../..
+uv run python -m bench.orchestrator bench/conf/result_delivery_smoke.yaml
+uv run python -m bench.orchestrator bench/conf/result_delivery.yaml
+uv run python -m bench.report bench/results/result_delivery/<timestamp>
+```
+
 ## Run protocol
 
 A series is a list of blocks, one per (engine, P). Each block follows the same protocol.

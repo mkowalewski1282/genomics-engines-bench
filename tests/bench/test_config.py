@@ -335,3 +335,31 @@ def test_flight_variant_in_a_full_series_is_a_config_error(variant):
     with pytest.raises(ConfigError, match="result_mode a"):
         parse(raw(variants=["polars_bio", variant], result_mode="full"))
     assert parse(raw(variants=["polars_bio", variant])).variants == ("polars_bio", variant)
+
+
+def test_result_delivery_config_loads():
+    """The result-delivery series: the 31 scenarios of the index-once series in the same order,
+    polars-bio, ballista (result mode A) and the two flight variants at P = 1, 2, 4, 8 in result
+    mode A; polars-bio overlap 7-8 at P = 8 skipped as in index_once (memory)."""
+    cfg = load(REPO / "bench" / "conf" / "result_delivery.yaml")
+    index_once = load(REPO / "bench" / "conf" / "index_once.yaml")
+    assert [s.id for s in cfg.scenarios] == [s.id for s in index_once.scenarios]
+    assert len(cfg.scenarios) == 31
+    assert cfg.variants == ("polars_bio", "ballista", "ballista_flight_py", "ballista_flight_rs")
+    assert cfg.parallelism == (1, 2, 4, 8)
+    assert cfg.result_mode == "a" and cfg.warmup >= 1 and cfg.repeats == 5
+    assert cfg.seed == 20261130 and cfg.settle_s == 3.0
+    overlap_7_8 = next(s for s in cfg.scenarios if s.id == "overlap/7-8")
+    assert cfg.skip_reason(overlap_7_8, Block("polars_bio", 8))
+    assert not cfg.skip_reason(overlap_7_8, Block("ballista_flight_py", 8))
+
+
+def test_result_delivery_smoke_config_loads():
+    """The short run before the series: both flight variants at P = 1 and 8 on the largest
+    result (overlap 7-8), a result with empty partitions at P = 8 (overlap 1-2) and a single
+    stream (merge 5)."""
+    cfg = load(REPO / "bench" / "conf" / "result_delivery_smoke.yaml")
+    assert [s.id for s in cfg.scenarios] == ["overlap/7-8", "overlap/1-2", "merge/5"]
+    assert cfg.variants == ("ballista_flight_py", "ballista_flight_rs")
+    assert cfg.parallelism == (1, 8)
+    assert cfg.result_mode == "a" and cfg.warmup == 1 and cfg.repeats == 1
