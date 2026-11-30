@@ -18,6 +18,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import polars as pl
@@ -27,7 +28,8 @@ from bench.checksum import checksum_rows, format_checksum
 from bench.ops import OPS, OUTPUT_COLUMNS, UNARY_OPS, describe_diff, row_multiset
 from tests.test_ballista_multiprocess import _start_cluster
 
-BALLISTA_DIR = Path(__file__).resolve().parent.parent / "engines" / "ballista-genomics"
+ROOT = Path(__file__).resolve().parent.parent
+BALLISTA_DIR = ROOT / "engines" / "ballista-genomics"
 CLIENT = BALLISTA_DIR / "target" / "debug" / "bench_client"
 BUILD_HINT = (
     "cd engines/ballista-genomics && CARGO_BUILD_JOBS=1 cargo build --bin bench_client --bin ballista_node"
@@ -142,3 +144,25 @@ def test_bench_client_on_multiprocess_cluster(op, cluster, parquet_dirs, parquet
     out = tmp_path / f"{op}.parquet"
     env = {**os.environ, "BALLISTA_SCHEDULER_URL": cluster.url}
     check_result(op, run_client(op_args(op, a, b, out), env=env), out, parquet_expected[op])
+
+
+@pytest.mark.parametrize("op", OPS)
+def test_flight_runner_matches_reference_on_fixture(op, cluster, parquet_dirs, parquet_expected):
+    """Result mode stream with the Python receiver (bench/runners/ballista_flight_runner.py): the
+    rows and the checksum of the batches received in Python equal the polars-bio reference."""
+    a, b = parquet_dirs
+    args = ["--op", op, "--left", str(a)] + ([] if op in UNARY_OPS else ["--right", str(b)])
+    if not CLIENT.exists():
+        pytest.fail(f"missing binary bench_client - build it: {BUILD_HINT}")
+    r = subprocess.run(
+        [sys.executable, "-m", "bench.runners.ballista_flight_runner", *args,
+         "--result-mode", "checksum", "--bench-client", str(CLIENT)],
+        cwd=BALLISTA_DIR, capture_output=True, text=True, timeout=180,
+        env={**os.environ, "BALLISTA_SCHEDULER_URL": cluster.url, "PYTHONPATH": str(ROOT)},
+    )
+    assert r.returncode == 0, f"{op}: exit code {r.returncode}\nstderr:\n{r.stderr[-3000:]}"
+    report = json.loads(r.stdout.strip().splitlines()[-1])
+    expected = parquet_expected[op]
+    assert report["rows"] == sum(expected.values())
+    assert report["checksum"] == format_checksum(checksum_rows(op, expected.elements()))
+    assert report["extra"]["receiver"] == "python"
