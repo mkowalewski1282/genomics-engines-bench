@@ -214,7 +214,9 @@ and without disk; `VARIANT_DELIVERY` in `bench/config.py`):
 | `ballista_flight_py` | as `ballista` | a Flight server in a Python process takes the batches in a loop, as the polars-bio runner does | `python -m bench.runners.ballista_flight_runner --result-mode count\|checksum --bench-client …`, which runs `bench_client --result-mode stream-* --stream-to …` |
 | `ballista_flight_rs` | as `ballista` | `bench_client`'s built-in Flight server (Rust) | `bench_client --result-mode stream-count\|stream-checksum` |
 
-Both receivers run on the system core, as the client of `ballista` does (polars-bio takes its
+The Python receiver runs with `ARROW_DEFAULT_MEMORY_POOL=system` and `MALLOC_ARENA_MAX=2`
+(`PYTHON_RECEIVER_ENV` in `bench/engines.py`, recorded with the run): with the default allocators
+it kept up to 1.9 GB of freed buffers at P = 8. Both receivers run on the system core, as the client of `ballista` does (polars-bio takes its
 result on the block's P CPUs). The measured runs count the received rows, the warm-up runs
 checksum them on the receiver's side, and every run checks the received rows against the rows the
 tasks report. Time runs from sending the query to the later of the last received batch and the

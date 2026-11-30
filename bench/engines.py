@@ -40,6 +40,13 @@ from bench.procutil import EngineError, check_alive, free_port, wait_for_port
 from bench.runners.sail_server import sail_env
 
 REPO = Path(__file__).resolve().parent.parent
+#: Environment of the Python receiver of ballista_flight_py (bench/runners/ballista_flight_runner.py),
+#: on top of the cluster's: Arrow buffers from the system allocator and two glibc arenas, so the
+#: process returns the buffers it has counted. With the defaults (jemalloc, one arena per
+#: thread) a receiver of 8 streams kept up to 1.9 GB of freed buffers (smoke run of 2026-11-30,
+#: overlap 7-8 at P = 8: memory guard, swap); with these settings a pyarrow Flight server fed
+#: at the same rate peaked at 0.5-0.85 GB instead of 1.6 GB, at the same throughput.
+PYTHON_RECEIVER_ENV = {"ARROW_DEFAULT_MEMORY_POOL": "system", "MALLOC_ARENA_MAX": "2"}
 
 
 def _ballista_submodule() -> Path:
@@ -331,7 +338,8 @@ class BallistaEngine:
 
     def env_record(self) -> dict[str, str]:
         keys = ("BIO_TARGET_PARTITIONS", "BALLISTA_GRPC_MAX_MESSAGE_BYTES", *self.variant_env)
-        return {k: self.env[k] for k in keys}
+        receiver = PYTHON_RECEIVER_ENV if self.delivery == "python" else {}
+        return {**{k: self.env[k] for k in keys}, **receiver}
 
     def start(self) -> None:
         """Start the cluster; after a failure (e.g. an executor rejected at registration) start
@@ -438,7 +446,7 @@ class BallistaEngine:
         return Command(
             [*taskset(self.system), sys.executable, "-m", "bench.runners.ballista_flight_runner", *args,
              "--result-mode", result_mode, "--bench-client", client],
-            env,
+            {**env, **PYTHON_RECEIVER_ENV},
             REPO,
         )
 
