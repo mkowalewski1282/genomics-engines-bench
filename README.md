@@ -200,6 +200,28 @@ and the Ballista settings reported by `bench_client --version-info` are recorded
 `engine_versions`. A series measured for the thesis follows the [Run protocol](#run-protocol)
 (idle machine, no swap: a run with swap is invalid).
 
+### Result-delivery variants
+
+In result mode A the `ballista` variants leave the result on the executors: the client gets one
+row count per task, so their time covers the computation, not the delivery of the rows, while
+the polars-bio runner takes every batch of its result into Python. Two variants deliver every
+row of the `ballista` engine's result to the client (result mode stream of ballista-genomics:
+every task of the last stage sends its batches over Arrow Flight while it computes, uncompressed
+and without disk; `VARIANT_DELIVERY` in `bench/config.py`):
+
+| Variant | Environment | Receiver | Command |
+|---|---|---|---|
+| `ballista_flight_py` | as `ballista` | a Flight server in a Python process takes the batches in a loop, as the polars-bio runner does | `python -m bench.runners.ballista_flight_runner --result-mode count\|checksum --bench-client …`, which runs `bench_client --result-mode stream-* --stream-to …` |
+| `ballista_flight_rs` | as `ballista` | `bench_client`'s built-in Flight server (Rust) | `bench_client --result-mode stream-count\|stream-checksum` |
+
+Both receivers run on the system core, as the client of `ballista` does (polars-bio takes its
+result on the block's P CPUs). The measured runs count the received rows, the warm-up runs
+checksum them on the receiver's side, and every run checks the received rows against the rows the
+tasks report. Time runs from sending the query to the later of the last received batch and the
+end of the Ballista query; `phases.last_batch_s` is the last received batch. The flight variants
+need `result_mode: a` (a "full" series is a configuration error), and have no EXPLAIN ANALYZE pass
+(their plan is that of `ballista` but for its top node).
+
 ## Run protocol
 
 A series is a list of blocks, one per (engine, P). Each block follows the same protocol.
@@ -292,8 +314,10 @@ table:
 The rows above are abridged from a smoke series (one run per cell, small data; the P = 1 rows of
 `ballista` and `sail` are left out). They only show the shape of the table and are not results.
 
-- `variant`: `polars_bio`, `ballista`, `ballista_local`, `ballista_right` or `sail` (the Ballista
-  variants of the [index-once series](#index-once-series) differ only in their index settings).
+- `variant`: `polars_bio`, `ballista`, `ballista_local`, `ballista_right`, `ballista_flight_py`,
+  `ballista_flight_rs` or `sail` (the Ballista variants of the [index-once
+  series](#index-once-series) differ only in their index settings, the
+  [result-delivery variants](#result-delivery-variants) in how the result reaches the client).
 - `P`: the parallelism. A trailing `*` marks a point whose CPUs include SMT siblings.
 - `n valid`: the number of valid measured runs behind the median. Invalid runs are not counted.
 - `median`, `min`, `max`: `t_total_s` in seconds over the valid runs.

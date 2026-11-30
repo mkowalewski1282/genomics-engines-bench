@@ -24,6 +24,8 @@ VARIANT_STYLE = {
     "ballista": ("#eb6834", "s"),
     "ballista_local": ("#b8327a", "D"),
     "ballista_right": ("#8a6a00", "v"),
+    "ballista_flight_py": ("#6250d6", "P"),
+    "ballista_flight_rs": ("#d43d51", "X"),
     "sail": ("#1baf7a", "^"),
 }
 VARIANT_ORDER = list(VARIANT_STYLE)

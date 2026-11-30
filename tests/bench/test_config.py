@@ -8,8 +8,8 @@ from pathlib import Path
 import pytest
 
 from bench.config import (
-    DEFAULT_PARALLELISM, VARIANT_ENV, VARIANTS, Block, ConfigError, Scenario, blocks, check_data, load,
-    parse, round_order,
+    DEFAULT_PARALLELISM, VARIANT_DELIVERY, VARIANT_ENV, VARIANTS, Block, ConfigError, Scenario, blocks,
+    check_data, load, parse, round_order,
 )
 from bench.data.datasets import DATASETS
 
@@ -142,7 +142,10 @@ def test_nodes_key_reports_rename():
 def test_blocks_are_variants_times_parallelism():
     """Every variant for every P; variant order fixed (VARIANTS), P ascending."""
     cfg = parse(raw(variants=["sail", "polars_bio", "ballista"], parallelism=_DELETE))
-    assert VARIANTS == ("polars_bio", "ballista", "ballista_local", "ballista_right", "sail")
+    assert VARIANTS == (
+        "polars_bio", "ballista", "ballista_local", "ballista_right", "ballista_flight_py",
+        "ballista_flight_rs", "sail",
+    )
     assert blocks(cfg) == [Block(v, p) for v in ("polars_bio", "ballista", "sail") for p in (1, 2, 4, 8)]
     assert len(blocks(cfg)) == 12
     assert Block("ballista", 4).label == "ballista P=4"
@@ -155,6 +158,8 @@ def test_ballista_variants_differ_only_by_environment():
         "ballista": {"BIO_INDEX_MODE": "shared", "BIO_OVERLAP_INDEX_SIDE": "smaller"},
         "ballista_local": {"BIO_INDEX_MODE": "local", "BIO_OVERLAP_INDEX_SIDE": "smaller"},
         "ballista_right": {"BIO_INDEX_MODE": "shared", "BIO_OVERLAP_INDEX_SIDE": "right"},
+        "ballista_flight_py": {"BIO_INDEX_MODE": "shared", "BIO_OVERLAP_INDEX_SIDE": "smaller"},
+        "ballista_flight_rs": {"BIO_INDEX_MODE": "shared", "BIO_OVERLAP_INDEX_SIDE": "smaller"},
     }
     cfg = parse(raw(variants=["ballista_right", "ballista_local"], parallelism=[2]))
     assert blocks(cfg) == [Block("ballista_local", 2), Block("ballista_right", 2)]
@@ -313,3 +318,20 @@ def test_index_once_config_loads():
         for s in cfg.scenarios:
             if s.op != "overlap":
                 assert cfg.skip_reason(s, Block("ballista_right", p)), (s.id, p)
+
+
+def test_flight_variants_share_the_ballista_environment():
+    """The flight variants run the `ballista` engine (index shared, overlap indexes the smaller
+    input) and differ only in how the result reaches the client."""
+    assert {"ballista_flight_py", "ballista_flight_rs"} <= set(VARIANTS)
+    assert VARIANT_ENV["ballista_flight_py"] == VARIANT_ENV["ballista_flight_rs"] == VARIANT_ENV["ballista"]
+    assert VARIANT_DELIVERY == {"ballista_flight_py": "python", "ballista_flight_rs": "rust"}
+
+
+@pytest.mark.parametrize("variant", ["ballista_flight_py", "ballista_flight_rs"])
+def test_flight_variant_in_a_full_series_is_a_config_error(variant):
+    """Mode stream replaces result mode A's summary with delivered rows; a "full" series has
+    no stream mode."""
+    with pytest.raises(ConfigError, match="result_mode a"):
+        parse(raw(variants=["polars_bio", variant], result_mode="full"))
+    assert parse(raw(variants=["polars_bio", variant])).variants == ("polars_bio", variant)

@@ -101,3 +101,10 @@ def test_ballista_binaries_and_variant_are_checked_for_every_ballista_variant(tm
     })
     preflight.run(cfg, "debug", layout(tmp_path, [[0, 1], [2, 3], [4, 5]]))
     assert checked == ["binaries", "variant"]
+
+
+def test_preflight_requires_pyarrow_flight_for_the_python_receiver(monkeypatch):
+    monkeypatch.setattr(preflight, "_importable", lambda name: name != "pyarrow.flight")
+    preflight.check_tools(["polars_bio", "ballista", "ballista_flight_rs"])
+    with pytest.raises(ConfigError, match="pyarrow.flight"):
+        preflight.check_tools(["ballista_flight_py"])

@@ -59,9 +59,9 @@ def series(data_root, tmp_path_factory):
 def test_every_planned_run_is_recorded(series):
     summary, df = series
     # reference: 5 scenarios (the overlap/1-2 control is among them); blocks: polars-bio, the
-    # three Ballista variants and Sail at P = 1 and 2, each with 2 control runs, a warm-up of the
+    # five Ballista variants and Sail at P = 1 and 2, each with 2 control runs, a warm-up of the
     # 5 scenarios (validating the checksum) and 5 measured runs
-    assert df.height == 5 + 10 * (2 + 5 + 5)
+    assert df.height == 5 + 14 * (2 + 5 + 5)
     assert summary.rows == df.height and not summary.failures
 
 
@@ -80,7 +80,9 @@ def test_rows_record_parallelism_cpus_and_smt(series):
     assert set(zip(df["variant"], df["parallelism"])) == {
         (REFERENCE_VARIANT, 1), (CONTROL_VARIANT, 2), ("polars_bio", 1), ("polars_bio", 2),
         ("ballista", 1), ("ballista", 2), ("ballista_local", 1), ("ballista_local", 2),
-        ("ballista_right", 1), ("ballista_right", 2), ("sail", 1), ("sail", 2),
+        ("ballista_right", 1), ("ballista_right", 2), ("ballista_flight_py", 1),
+        ("ballista_flight_py", 2), ("ballista_flight_rs", 1), ("ballista_flight_rs", 2),
+        ("sail", 1), ("sail", 2),
     }
     for row in df.iter_rows(named=True):
         if row["variant"] == CONTROL_VARIANT:
@@ -104,6 +106,8 @@ def test_partitions_follow_variant_and_parallelism(series):
         ("polars_bio", 2): {2}, ("ballista", 1): {2}, ("ballista", 2): {2},
         ("ballista_local", 1): {2}, ("ballista_local", 2): {2},
         ("ballista_right", 1): {2}, ("ballista_right", 2): {2},
+        ("ballista_flight_py", 1): {2}, ("ballista_flight_py", 2): {2},
+        ("ballista_flight_rs", 1): {2}, ("ballista_flight_rs", 2): {2},
     }
 
 
@@ -205,13 +209,24 @@ def test_ballista_index_build_is_measured(series):
 @pytest.mark.parallelism(2)
 def test_result_mode_a_keeps_the_result_with_the_engine(series):
     """The reference carries the checksum; the measured and control runs of the engines with
-    result mode A carry only the row count; Sail delivers the whole result."""
+    result mode A carry only the row count; the flight variants deliver every row to their
+    receiver, which counts them (stream-count) or, in the warm-up, checksums them; Sail delivers
+    the whole result."""
     _, df = series
     assert df.filter(pl.col("is_reference"))["checksum"].is_not_null().all()
     engines = df.filter(~pl.col("is_reference") & (pl.col("variant") != "sail"))
     assert engines.filter(pl.col("is_warmup"))["checksum"].is_not_null().all()
     measured = engines.filter(~pl.col("is_warmup"))
     assert measured["checksum"].is_null().all()
-    modes = {json.loads(e)["result_mode"] for e in measured["extra"]}
-    assert modes == {"count"}
+    modes = {
+        (variant, json.loads(e)["result_mode"]) for variant, e in zip(measured["variant"], measured["extra"])
+    }
+    stream = {"ballista_flight_py", "ballista_flight_rs"}
+    assert {mode for variant, mode in modes if variant in stream} == {"stream-count"}
+    assert {mode for variant, mode in modes if variant not in stream} == {"count"}
+    receivers = {
+        (variant, json.loads(e)["receiver"]) for variant, e in zip(measured["variant"], measured["extra"])
+        if variant in stream
+    }
+    assert receivers == {("ballista_flight_py", "python"), ("ballista_flight_rs", "rust")}
     assert df.filter(pl.col("variant") == "sail")["checksum"].is_not_null().all()

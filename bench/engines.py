@@ -33,7 +33,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from bench import logscan
-from bench.config import VARIANT_ENV, Scenario
+from bench.config import VARIANT_DELIVERY, VARIANT_ENV, Scenario
 from bench.cpus import CpuLayout, control_cpus, cpus_for
 from bench.data.datasets import resolve
 from bench.procutil import EngineError, check_alive, free_port, wait_for_port
@@ -307,7 +307,7 @@ class BallistaEngine:
 
     def __init__(self, parallelism: int, cpus, *, system, profile: str, data_root: Path,
                  log_dir: Path, grpc_max_message_bytes: int = GRPC_MAX_MESSAGE_BYTES,
-                 variant_env: dict[str, str] | None = None):
+                 variant_env: dict[str, str] | None = None, delivery: str | None = None):
         self.cpus, self.system = tuple(cpus), tuple(system)
         _require_cpus(parallelism, self.cpus)
         self.parallelism, self.profile = parallelism, profile
@@ -315,6 +315,9 @@ class BallistaEngine:
         # At least 2 partitions: the binaries reject fewer (see BALLISTA_MIN_TARGET_PARTITIONS).
         partitions = max(parallelism, BALLISTA_MIN_TARGET_PARTITIONS)
         self.variant_env = dict(variant_env or {})
+        #: None - result mode A (the result stays on the executors); "rust" / "python" - mode
+        #: stream, every row received by bench_client or by the Python runner (VARIANT_DELIVERY).
+        self.delivery = delivery
         self.env = {
             **base_env(),
             "BIO_TARGET_PARTITIONS": str(partitions),
@@ -415,15 +418,35 @@ class BallistaEngine:
         return [name for name, proc in self.procs.items() if proc.poll() is not None]
 
     def command(self, scenario: Scenario, result_mode: str = "full") -> Command:
+        """bench_client on the system core. With a delivery (mode stream) the runner's
+        `count` / `checksum` is what the receiver does with the delivered rows: bench_client
+        `--result-mode stream-<mode>` with its built-in receiver ("rust"), or the Python runner
+        that hosts the receiver and runs bench_client ("python"), both on the system core."""
+        env = {**self.env, "BALLISTA_SCHEDULER_URL": f"df://localhost:{self.port}"}
+        client = str(ballista_binary("bench_client", self.profile))
+        args = scenario_args(scenario, self.data_root)
+        if self.delivery is None:
+            return Command([*taskset(self.system), client, *args, *result_mode_args(result_mode)], env, BALLISTA_DIR)
+        if result_mode not in ("count", "checksum"):
+            raise ValueError(
+                f"delivery {self.delivery}: mode stream takes the count or checksum of result mode A, not {result_mode!r}"
+            )
+        if self.delivery == "rust":
+            return Command(
+                [*taskset(self.system), client, *args, "--result-mode", f"stream-{result_mode}"], env, BALLISTA_DIR
+            )
         return Command(
-            [*taskset(self.system), str(ballista_binary("bench_client", self.profile)),
-             *scenario_args(scenario, self.data_root), *result_mode_args(result_mode)],
-            {**self.env, "BALLISTA_SCHEDULER_URL": f"df://localhost:{self.port}"},
-            BALLISTA_DIR,
+            [*taskset(self.system), sys.executable, "-m", "bench.runners.ballista_flight_runner", *args,
+             "--result-mode", result_mode, "--bench-client", client],
+            env,
+            REPO,
         )
 
-    def explain_command(self, scenario: Scenario, target: Path, result_mode: str = "full") -> Command:
-        """An extra, unmeasured EXPLAIN ANALYZE run (of the plan of the given result mode)."""
+    def explain_command(self, scenario: Scenario, target: Path, result_mode: str = "full") -> Command | None:
+        """An extra, unmeasured EXPLAIN ANALYZE run (of the plan of the given result mode). None
+        with a delivery: the plan is that of `ballista` up to its top node."""
+        if self.delivery is not None:
+            return None
         command = self.command(scenario, result_mode)
         return Command([*command.argv, "--explain-analyze", str(target)], command.env, command.cwd)
 
@@ -558,6 +581,7 @@ def make_engine(variant: str, parallelism: int, *, layout: CpuLayout, data_root:
         return BallistaEngine(
             parallelism, cpus_for(layout, parallelism), system=layout.system, profile=profile,
             data_root=data_root, log_dir=log_dir, variant_env=VARIANT_ENV[variant],
+            delivery=VARIANT_DELIVERY.get(variant),
         )
     if variant == "sail":
         return SailEngine(

@@ -173,6 +173,46 @@ def test_ballista_pins_one_executor_per_cpu(laptop, tmp_path, monkeypatch):
         ballista.stop()
 
 
+def _flight_engine(variant, laptop, tmp_path):
+    e = engine(variant, 2, laptop, tmp_path)
+    e.port = 50123
+    return e
+
+
+@pytest.mark.parametrize("result_mode", ["count", "checksum"])
+def test_rust_delivery_command_uses_stream_mode(result_mode, laptop, tmp_path):
+    """ballista_flight_rs: bench_client with its built-in Flight receiver, on the system core."""
+    cmd = _flight_engine("ballista_flight_rs", laptop, tmp_path).command(Scenario("overlap", "1-2"), result_mode)
+    assert cmd.argv[:3] == ["taskset", "-c", "0,1"]
+    assert cmd.argv[3].endswith("bench_client")
+    flag = cmd.argv.index("--result-mode")
+    assert cmd.argv[flag + 1] == f"stream-{result_mode}"
+    assert "--stream-to" not in cmd.argv
+    assert cmd.env["BALLISTA_SCHEDULER_URL"] == "df://localhost:50123"
+    assert cmd.env["BIO_INDEX_MODE"] == "shared" and cmd.env["BIO_OVERLAP_INDEX_SIDE"] == "smaller"
+
+
+@pytest.mark.parametrize("result_mode", ["count", "checksum"])
+def test_python_delivery_command_runs_the_flight_runner(result_mode, laptop, tmp_path):
+    """ballista_flight_py: the Python runner hosts the receiver and runs bench_client, on the
+    system core, with the cluster's environment."""
+    cmd = _flight_engine("ballista_flight_py", laptop, tmp_path).command(Scenario("overlap", "1-2"), result_mode)
+    assert cmd.argv[:3] == ["taskset", "-c", "0,1"]
+    assert cmd.argv[cmd.argv.index("-m") + 1] == "bench.runners.ballista_flight_runner"
+    assert cmd.argv[cmd.argv.index("--result-mode") + 1] == result_mode
+    assert cmd.argv[cmd.argv.index("--bench-client") + 1].endswith("bench_client")
+    assert cmd.env["BALLISTA_SCHEDULER_URL"] == "df://localhost:50123"
+    assert cmd.env["BIO_INDEX_MODE"] == "shared" and cmd.env["BIO_TARGET_PARTITIONS"] == "2"
+
+
+@pytest.mark.parametrize("variant", ["ballista_flight_py", "ballista_flight_rs"])
+def test_flight_variants_have_no_explain_run_and_no_full_mode(variant, laptop, tmp_path):
+    e = _flight_engine(variant, laptop, tmp_path)
+    assert e.explain_command(Scenario("overlap", "1-2"), tmp_path / "plan.txt", "count") is None
+    with pytest.raises(ValueError, match="result mode A"):
+        e.command(Scenario("overlap", "1-2"), "full")
+
+
 def test_ballista_keeps_at_least_two_target_partitions(laptop, tmp_path):
     """P = 1: the Ballista binaries reject BIO_TARGET_PARTITIONS < 2 (runner.rs, target_partitions:
     with 1 partition DataFusion does not insert a hash repartition), so a single executor with
