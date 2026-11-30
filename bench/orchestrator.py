@@ -121,7 +121,9 @@ def execute(command: Command, *, timeout_s: float, mem_floor: int, probe: Probe,
             dead: Callable[[], list[str]] = lambda: []) -> Outcome:
     """Run the runner with its output going to files — pipes could deadlock a runner that floods
     stderr — while watching the time limit, the memory guard and the engine processes (`dead`:
-    names of processes that died); kills the runner's whole process group."""
+    names of processes that died); kills the runner's whole process group - also after the
+    runner has exited, so a child it left behind (bench_client under the Python flight runner)
+    does not run on into the next run."""
     out_path, err_path = scratch / "stdout.txt", scratch / "stderr.txt"
     killed: str | None = None
     t0 = time.monotonic()
@@ -149,11 +151,11 @@ def execute(command: Command, *, timeout_s: float, mem_floor: int, probe: Probe,
                     break
                 time.sleep(POLL_S)
         finally:
-            if proc.poll() is None:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+            # The group outlives its leader while a member lives; no member left -> ProcessLookupError.
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
             proc.wait()
     return Outcome(
         proc.returncode,

@@ -218,7 +218,11 @@ Both receivers run on the system core, as the client of `ballista` does (polars-
 result on the block's P CPUs). The measured runs count the received rows, the warm-up runs
 checksum them on the receiver's side, and every run checks the received rows against the rows the
 tasks report. Time runs from sending the query to the later of the last received batch and the
-end of the Ballista query; `phases.last_batch_s` is the last received batch. The flight variants
+end of the Ballista query, on bench_client's monotonic clock; `phases.last_batch_s` is the last
+received batch. The two receivers differ in more than the language: bench_client's server has
+fixed HTTP/2 windows (8 MiB per stream, 1 MiB frames, ballista-genomics TECHNICAL.md), pyarrow's
+gRPC server sizes its windows itself, so `ballista_flight_py` − `ballista_flight_rs` is not only
+the cost of Python. The flight variants
 need `result_mode: a` (a "full" series is a configuration error), and have no EXPLAIN ANALYZE pass
 (their plan is that of `ballista` but for its top node).
 

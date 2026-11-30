@@ -984,3 +984,25 @@ def test_full_series_never_asks_for_another_mode(tmp_path):
     factory = make_factory()
     run(tmp_path, cfg=config(result_mode="full"), factory=factory)
     assert {mode for _, _, mode in factory.modes} == {"full"}
+
+
+def _alive(pid: int) -> bool:
+    try:
+        state = Path(f"/proc/{pid}/stat").read_text().split(")")[-1].split()[0]
+    except FileNotFoundError:
+        return False
+    return state != "Z"
+
+
+def test_execute_kills_what_the_runner_left_behind(tmp_path):
+    """A runner that exits while its child still runs (the Python flight runner killed alone,
+    bench_client still running): the child must not live on into the next run."""
+    pid_file = tmp_path / "child.pid"
+    command = Command(["sh", "-c", f"sleep 60 & echo $! > {pid_file}; exit 3"], dict(os.environ), tmp_path)
+    outcome = orch.execute(command, timeout_s=30, mem_floor=0, probe=probe(), scratch=tmp_path)
+    assert outcome.returncode == 3
+    child = int(pid_file.read_text())
+    deadline = time.monotonic() + 5
+    while _alive(child) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert not _alive(child), f"process {child} outlived its runner"

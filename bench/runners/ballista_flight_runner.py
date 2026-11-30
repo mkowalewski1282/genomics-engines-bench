@@ -15,12 +15,15 @@ token, a second stream with the same id and a stream without its end marker are 
 the run fails; so does a difference between the received rows and the rows the tasks report
 (bench_client's `rows`).
 
-Time, on the wall clock of the host: from `extra.t_submit_unix` of bench_client (taken just
-before it sends the query) to the later of the last received batch and `extra.t_done_unix` (the
-end of the Ballista query). The start of the bench_client process and its connection to the
-cluster are excluded, as process start-up and imports are in the polars-bio runner.
-`phases.first_batch_s`, `phases.last_batch_s`: the first and the last received batch (no
-batches → t_total_s). Peak memory: this process (VmHWM, reset before bench_client starts) plus
+Time: `t_total_s` is bench_client's own (monotonic) time of the query, from just before it sends
+the query to the query's end. A task ends only after this receiver has answered its stream, so
+the last batch is received before the query ends: the query's end is the later of the two
+events, as with bench_client's built-in receiver. The start of the bench_client process and its
+connection to the cluster are excluded, as process start-up and imports are in the polars-bio
+runner. `phases.first_batch_s`, `phases.last_batch_s`: the first and the last received batch,
+placed on the wall clock of the host from `extra.t_submit_unix` (bench_client's wall-clock
+instant of sending the query; no batches → t_total_s); `extra.clock_skew` is true when the last
+batch lands more than 10 ms after the query's end, i.e. the wall clock stepped during the run. Peak memory: this process (VmHWM, reset before bench_client starts) plus
 bench_client's `peak_rss_bytes`. `extra.result_mode` is `stream-count` or `stream-checksum`, as
 bench_client names the mode; `extra.receiver` is `python`.
 """
@@ -46,6 +49,8 @@ PROG = "ballista_flight_runner"
 STREAM_END_MARKER = b"ballista-genomics:end-of-stream"
 #: The longest the runner waits, after bench_client has exited, for streams still being read.
 FINISH_TIMEOUT_S = 30.0
+#: A last batch later than the query's end by more than this means the wall clock stepped.
+CLOCK_SKEW_S = 0.010
 
 
 class FlightReceiver(flight.FlightServerBase):
@@ -173,8 +178,9 @@ def run(op: str, left: Path, right: Path | None, cols: tuple[str, str, str], res
             )
         extra = report["extra"]
         t_submit, t_done = extra["t_submit_unix"], extra["t_done_unix"]
-        t_total_s = max(receiver.last_batch or t_done, t_done) - t_submit
+        t_total_s = report["t_total_s"]
         since = lambda t: t_total_s if t is None else t - t_submit  # noqa: E731
+        clock_skew = since(receiver.last_batch) > t_total_s + CLOCK_SKEW_S
         return report_line(
             rows=receiver.rows,
             checksum=None if receiver.checksum is None else receiver.checksum.hex(),
@@ -189,6 +195,7 @@ def run(op: str, left: Path, right: Path | None, cols: tuple[str, str, str], res
                 "stream_rows": report["rows"],
                 "t_submit_unix": t_submit,
                 "t_done_unix": t_done,
+                "clock_skew": clock_skew,
             },
         )
     finally:

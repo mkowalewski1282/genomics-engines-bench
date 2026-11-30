@@ -12,6 +12,10 @@ coordinates). Behaviour is controlled by environment variables:
 - FAKE_FLIGHT_DUPLICATE=1: the stream of the first task is sent twice under the same id;
 - FAKE_FLIGHT_NO_END=1: the first stream ends without the end marker;
 - FAKE_FLIGHT_EXTRA_ROWS=N: the report claims N rows more than were sent;
+- FAKE_FLIGHT_EMPTY=1: one more stream, with the schema and the end marker only (a task with no
+  rows);
+- FAKE_FLIGHT_FOREIGN=1: the first stream carries another token;
+- FAKE_FLIGHT_T_TOTAL=S: the reported t_total_s (bench_client's monotonic time of the query);
 - FAKE_FLIGHT_EXIT=N: exit with code N (after sending) instead of reporting.
 """
 
@@ -47,7 +51,8 @@ def overlap_batches(stream: int, rows: int) -> list[pa.RecordBatch]:
 
 def send(client: flight.FlightClient, token: str, stream_id: str, batches, end: bool = True) -> None:
     descriptor = flight.FlightDescriptor.for_path(token, stream_id)
-    writer, _ = client.do_put(descriptor, batches[0].schema)
+    schema = batches[0].schema if batches else overlap_batches(0, 1)[0].schema
+    writer, _ = client.do_put(descriptor, schema)
     for batch in batches:
         writer.write_batch(batch)
     if end:
@@ -69,9 +74,13 @@ def main() -> int:
         for k in range(streams):
             stream_id = f"TID fake/0.0/{k}.0/0"
             no_end = k == 0 and os.environ.get("FAKE_FLIGHT_NO_END") == "1"
-            send(client, token, stream_id, overlap_batches(k, rows), end=not no_end)
+            foreign = k == 0 and os.environ.get("FAKE_FLIGHT_FOREIGN") == "1"
+            stream_token = f"{int(token, 16) + 1:016x}" if foreign else token
+            send(client, stream_token, stream_id, overlap_batches(k, rows), end=not no_end)
             if k == 0 and os.environ.get("FAKE_FLIGHT_DUPLICATE") == "1":
                 send(client, token, stream_id, overlap_batches(k, rows))
+        if os.environ.get("FAKE_FLIGHT_EMPTY") == "1":
+            send(client, token, f"TID fake/0.0/{streams}.0/0", [])
     except flight.FlightError as e:
         print(f"bench_client: stream refused: {e}", file=sys.stderr)
         return 1
@@ -81,7 +90,8 @@ def main() -> int:
         return int(os.environ["FAKE_FLIGHT_EXIT"])
     reported = streams * rows + int(os.environ.get("FAKE_FLIGHT_EXTRA_ROWS", "0"))
     print(json.dumps({
-        "rows": reported, "checksum": None, "t_total_s": t_done - t_submit,
+        "rows": reported, "checksum": None,
+        "t_total_s": float(os.environ.get("FAKE_FLIGHT_T_TOTAL", t_done - t_submit)),
         "phases": {"first_batch_s": 0.0},
         "extra": {
             "target_partitions": streams, "checksum_s": 0.0, "result_mode": args.result_mode,

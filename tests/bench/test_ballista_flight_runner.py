@@ -94,5 +94,31 @@ def test_runner_fails_when_the_client_fails(fake_client):
     assert "fake failure" in r.stderr
 
 
+def test_runner_accepts_an_empty_stream(fake_client):
+    """A task with no rows sends the schema and the end marker only."""
+    report = report_of(run_runner(fake_client, "checksum", FAKE_FLIGHT_EMPTY="1", FAKE_FLIGHT_ROWS="400"))
+    expected = Checksum("overlap")
+    for k in range(2):
+        for batch in overlap_batches(k, 400):
+            expected.update(batch)
+    assert (report["rows"], report["checksum"]) == (800, expected.hex())
+
+
+def test_runner_refuses_a_foreign_token(fake_client):
+    r = run_runner(fake_client, FAKE_FLIGHT_FOREIGN="1")
+    assert r.returncode == 1, r.stderr
+    assert "foreign token" in r.stderr
+
+
+def test_runner_takes_the_total_time_from_bench_client(fake_client):
+    """t_total_s is bench_client's monotonic time of the query (the last batch always comes
+    before the query's end); the wall clock only places the batches (phases)."""
+    report = report_of(run_runner(fake_client, FAKE_FLIGHT_T_TOTAL="12.5"))
+    assert report["t_total_s"] == 12.5
+    assert report["extra"]["clock_skew"] is False
+    report = report_of(run_runner(fake_client, FAKE_FLIGHT_T_TOTAL="0.000001"))
+    assert report["extra"]["clock_skew"] is True
+
+
 def test_end_marker_matches_the_fake_sender():
     assert STREAM_END_MARKER == fake_flight_client.STREAM_END_MARKER
