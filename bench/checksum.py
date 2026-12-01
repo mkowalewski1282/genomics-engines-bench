@@ -157,6 +157,14 @@ class Checksum:
         if group:
             self.update(pa.Table.from_batches(group))
 
+    def merge(self, other: "Checksum") -> None:
+        """Add the checksum of a disjoint part of the same result (the sum is additive)."""
+        if other.op != self.op:
+            raise ValueError(f"cannot merge a checksum of {other.op} into one of {self.op}")
+        with np.errstate(over="ignore"):
+            self._sum += other._sum
+        self.rows += other.rows
+
     @property
     def value(self) -> int:
         return int(self._sum)

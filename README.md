@@ -200,6 +200,55 @@ and the Ballista settings reported by `bench_client --version-info` are recorded
 `engine_versions`. A series measured for the thesis follows the [Run protocol](#run-protocol)
 (idle machine, no swap: a run with swap is invalid).
 
+### Result-delivery variants
+
+In result mode A the `ballista` variants leave the result on the executors: the client gets one
+row count per task, so their time covers the computation, not the delivery of the rows, while
+the polars-bio runner takes every batch of its result into Python. Two variants deliver every
+row of the `ballista` engine's result to the client (result mode stream of ballista-genomics:
+every task of the last stage sends its batches over Arrow Flight while it computes, uncompressed
+and without disk; `VARIANT_DELIVERY` in `bench/config.py`):
+
+| Variant | Environment | Receiver | Command |
+|---|---|---|---|
+| `ballista_flight_py` | as `ballista` | a Flight server in a Python process takes the batches in a loop, as the polars-bio runner does | `python -m bench.runners.ballista_flight_runner --result-mode count\|checksum --bench-client …`, which runs `bench_client --result-mode stream-* --stream-to …` |
+| `ballista_flight_rs` | as `ballista` | `bench_client`'s built-in Flight server (Rust) | `bench_client --result-mode stream-count\|stream-checksum` |
+
+The Python receiver runs with `ARROW_DEFAULT_MEMORY_POOL=system` and `MALLOC_ARENA_MAX=2`
+(`PYTHON_RECEIVER_ENV` in `bench/engines.py`, recorded with the run): with the default allocators
+it kept up to 1.9 GB of freed buffers at P = 8. The contig columns arrive as `string` (offsets and
+bytes): ballista-genomics sends view columns that way, a third fewer bytes than the `string_view`
+the kernels produce and polars-bio hands to its runner. Both receivers run on the system core, as the client of `ballista` does (polars-bio takes its
+result on the block's P CPUs). The measured runs count the received rows, the warm-up runs
+checksum them on the receiver's side, and every run checks the received rows against the rows the
+tasks report. Time runs from sending the query to the later of the last received batch and the
+end of the Ballista query, on bench_client's monotonic clock; `phases.last_batch_s` is the last
+received batch. The two receivers differ in more than the language: bench_client's server has
+fixed HTTP/2 windows (8 MiB per stream, 1 MiB frames, ballista-genomics TECHNICAL.md), pyarrow's
+gRPC server sizes its windows itself, so `ballista_flight_py` − `ballista_flight_rs` is not only
+the cost of Python. The flight variants
+need `result_mode: a` (a "full" series is a configuration error), and have no EXPLAIN ANALYZE pass
+(their plan is that of `ballista` but for its top node).
+
+### Result-delivery series
+
+`bench/conf/result_delivery.yaml` runs the 31 scenarios of the index-once series with
+`polars_bio`, `ballista` (result mode A), `ballista_flight_py` and `ballista_flight_rs` at
+P = 1, 2, 4, 8 (polars-bio overlap 7-8 at P = 8 is skipped, as in index_once). `polars_bio`
+against `ballista_flight_py` compares "compute and deliver every row to Python" on both sides;
+`ballista_flight_rs` shows the engine and the transport without Python; a flight variant minus
+`ballista` is the cost of delivery. About 3300 runs, 5-6 hours (index_once: 2808 runs in
+3 h 44 min). Before it, a short run of the flight variants on the largest result and on empty
+partitions (`bench/conf/result_delivery_smoke.yaml`, 10-15 minutes) checks that every run is
+valid and nothing swaps. Both follow the [Run protocol](#run-protocol), with release binaries:
+
+```bash
+cd engines/ballista-genomics && CARGO_BUILD_JOBS=1 cargo build --release --bins && cd ../..
+uv run python -m bench.orchestrator bench/conf/result_delivery_smoke.yaml
+uv run python -m bench.orchestrator bench/conf/result_delivery.yaml
+uv run python -m bench.report bench/results/result_delivery/<timestamp>
+```
+
 ## Run protocol
 
 A series is a list of blocks, one per (engine, P). Each block follows the same protocol.
@@ -292,8 +341,10 @@ table:
 The rows above are abridged from a smoke series (one run per cell, small data; the P = 1 rows of
 `ballista` and `sail` are left out). They only show the shape of the table and are not results.
 
-- `variant`: `polars_bio`, `ballista`, `ballista_local`, `ballista_right` or `sail` (the Ballista
-  variants of the [index-once series](#index-once-series) differ only in their index settings).
+- `variant`: `polars_bio`, `ballista`, `ballista_local`, `ballista_right`, `ballista_flight_py`,
+  `ballista_flight_rs` or `sail` (the Ballista variants of the [index-once
+  series](#index-once-series) differ only in their index settings, the
+  [result-delivery variants](#result-delivery-variants) in how the result reaches the client).
 - `P`: the parallelism. A trailing `*` marks a point whose CPUs include SMT siblings.
 - `n valid`: the number of valid measured runs behind the median. Invalid runs are not counted.
 - `median`, `min`, `max`: `t_total_s` in seconds over the valid runs.

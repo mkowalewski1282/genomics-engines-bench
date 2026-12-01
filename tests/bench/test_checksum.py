@@ -41,6 +41,20 @@ def test_order_and_batching_do_not_matter(op):
     assert acc.hex() == vec.CHECKSUMS[op]
 
 
+@pytest.mark.parametrize("op", OPS)
+def test_merged_parts_give_the_checksum_of_the_whole(op):
+    """Disjoint parts checksummed separately (one per stream of the Flight runner) and merged."""
+    t = vec.table(op)
+    half = t.num_rows // 2
+    a, b = cs.Checksum(op), cs.Checksum(op)
+    a.update(t.slice(0, half))
+    b.update(t.slice(half))
+    a.merge(b)
+    assert (a.hex(), a.rows) == (vec.CHECKSUMS[op], t.num_rows)
+    with pytest.raises(ValueError):
+        a.merge(cs.Checksum("merge" if op != "merge" else "overlap"))
+
+
 def test_detects_values_swapped_between_rows():
     """A linear sum would depend only on column sums; swapping ends between rows
     (same column sums) must change the result."""

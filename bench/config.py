@@ -22,8 +22,13 @@ from bench.ops import OPS, UNARY_OPS
 #: P CPUs; ballista — P executors with 1 slot each, every one on a single CPU; sail — one server
 #: process with P workers of 1 slot each on P CPUs (applyInArrow with a pool of polars-bio
 #: contexts). ballista_local and ballista_right are the same Ballista engine with a different
-#: environment of all its processes and of the client (VARIANT_ENV).
-VARIANTS = ("polars_bio", "ballista", "ballista_local", "ballista_right", "sail")
+#: environment of all its processes and of the client (VARIANT_ENV). ballista_flight_py and
+#: ballista_flight_rs are the `ballista` engine with the result delivered to the client
+#: (VARIANT_DELIVERY).
+VARIANTS = (
+    "polars_bio", "ballista", "ballista_local", "ballista_right", "ballista_flight_py",
+    "ballista_flight_rs", "sail",
+)
 #: Environment of the Ballista variants (engines/ballista-genomics, src/dist_options.rs):
 #: `ballista` - the index is built once and shared through a file, overlap indexes the smaller
 #: input; `ballista_local` - every executor builds the index itself; `ballista_right` - overlap
@@ -32,7 +37,16 @@ VARIANT_ENV: dict[str, dict[str, str]] = {
     "ballista": {"BIO_INDEX_MODE": "shared", "BIO_OVERLAP_INDEX_SIDE": "smaller"},
     "ballista_local": {"BIO_INDEX_MODE": "local", "BIO_OVERLAP_INDEX_SIDE": "smaller"},
     "ballista_right": {"BIO_INDEX_MODE": "shared", "BIO_OVERLAP_INDEX_SIDE": "right"},
+    "ballista_flight_py": {"BIO_INDEX_MODE": "shared", "BIO_OVERLAP_INDEX_SIDE": "smaller"},
+    "ballista_flight_rs": {"BIO_INDEX_MODE": "shared", "BIO_OVERLAP_INDEX_SIDE": "smaller"},
 }
+#: Ballista variants that deliver every row of the result to the client (result mode stream of
+#: engines/ballista-genomics: the tasks send their batches over Arrow Flight while they compute):
+#: "python" - received in a Python process (bench/runners/ballista_flight_runner.py), as
+#: polars-bio's runner receives its result; "rust" - received by bench_client's built-in
+#: receiver. In a result mode A series their measured runs count the delivered rows and their
+#: warm-up runs checksum them, on the receiver's side.
+VARIANT_DELIVERY: dict[str, str] = {"ballista_flight_py": "python", "ballista_flight_rs": "rust"}
 #: How the runners deliver the result: "a" (result mode A) - the reference and warm-up runs
 #: report the row count and the checksum, the measured and control runs only the row count (the
 #: result stays with the engine); "full" - every run delivers the whole result and its checksum,
@@ -329,6 +343,12 @@ def parse(raw) -> SeriesConfig:
     result_mode = raw["result_mode"]
     if isinstance(result_mode, bool) or result_mode not in RESULT_MODES:
         raise ConfigError(f"result_mode: expected a or full, got {result_mode!r}")
+    flight = [v for v in variants if v in VARIANT_DELIVERY]
+    if result_mode == "full" and flight:
+        raise ConfigError(
+            f"variants {flight} deliver the result in mode stream, counted or checksummed by the "
+            "receiver: they need result_mode a"
+        )
     if result_mode == "a" and raw["warmup"] == 0:
         raise ConfigError(
             "result_mode a needs warmup >= 1: the warm-up runs validate the checksum, the measured runs count rows"

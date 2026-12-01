@@ -8,8 +8,8 @@ from pathlib import Path
 import pytest
 
 from bench.config import (
-    DEFAULT_PARALLELISM, VARIANT_ENV, VARIANTS, Block, ConfigError, Scenario, blocks, check_data, load,
-    parse, round_order,
+    DEFAULT_PARALLELISM, VARIANT_DELIVERY, VARIANT_ENV, VARIANTS, Block, ConfigError, Scenario, blocks,
+    check_data, load, parse, round_order,
 )
 from bench.data.datasets import DATASETS
 
@@ -142,7 +142,10 @@ def test_nodes_key_reports_rename():
 def test_blocks_are_variants_times_parallelism():
     """Every variant for every P; variant order fixed (VARIANTS), P ascending."""
     cfg = parse(raw(variants=["sail", "polars_bio", "ballista"], parallelism=_DELETE))
-    assert VARIANTS == ("polars_bio", "ballista", "ballista_local", "ballista_right", "sail")
+    assert VARIANTS == (
+        "polars_bio", "ballista", "ballista_local", "ballista_right", "ballista_flight_py",
+        "ballista_flight_rs", "sail",
+    )
     assert blocks(cfg) == [Block(v, p) for v in ("polars_bio", "ballista", "sail") for p in (1, 2, 4, 8)]
     assert len(blocks(cfg)) == 12
     assert Block("ballista", 4).label == "ballista P=4"
@@ -155,6 +158,8 @@ def test_ballista_variants_differ_only_by_environment():
         "ballista": {"BIO_INDEX_MODE": "shared", "BIO_OVERLAP_INDEX_SIDE": "smaller"},
         "ballista_local": {"BIO_INDEX_MODE": "local", "BIO_OVERLAP_INDEX_SIDE": "smaller"},
         "ballista_right": {"BIO_INDEX_MODE": "shared", "BIO_OVERLAP_INDEX_SIDE": "right"},
+        "ballista_flight_py": {"BIO_INDEX_MODE": "shared", "BIO_OVERLAP_INDEX_SIDE": "smaller"},
+        "ballista_flight_rs": {"BIO_INDEX_MODE": "shared", "BIO_OVERLAP_INDEX_SIDE": "smaller"},
     }
     cfg = parse(raw(variants=["ballista_right", "ballista_local"], parallelism=[2]))
     assert blocks(cfg) == [Block("ballista_local", 2), Block("ballista_right", 2)]
@@ -313,3 +318,48 @@ def test_index_once_config_loads():
         for s in cfg.scenarios:
             if s.op != "overlap":
                 assert cfg.skip_reason(s, Block("ballista_right", p)), (s.id, p)
+
+
+def test_flight_variants_share_the_ballista_environment():
+    """The flight variants run the `ballista` engine (index shared, overlap indexes the smaller
+    input) and differ only in how the result reaches the client."""
+    assert {"ballista_flight_py", "ballista_flight_rs"} <= set(VARIANTS)
+    assert VARIANT_ENV["ballista_flight_py"] == VARIANT_ENV["ballista_flight_rs"] == VARIANT_ENV["ballista"]
+    assert VARIANT_DELIVERY == {"ballista_flight_py": "python", "ballista_flight_rs": "rust"}
+
+
+@pytest.mark.parametrize("variant", ["ballista_flight_py", "ballista_flight_rs"])
+def test_flight_variant_in_a_full_series_is_a_config_error(variant):
+    """Mode stream replaces result mode A's summary with delivered rows; a "full" series has
+    no stream mode."""
+    with pytest.raises(ConfigError, match="result_mode a"):
+        parse(raw(variants=["polars_bio", variant], result_mode="full"))
+    assert parse(raw(variants=["polars_bio", variant])).variants == ("polars_bio", variant)
+
+
+def test_result_delivery_config_loads():
+    """The result-delivery series: the 31 scenarios of the index-once series in the same order,
+    polars-bio, ballista (result mode A) and the two flight variants at P = 1, 2, 4, 8 in result
+    mode A; polars-bio overlap 7-8 at P = 8 skipped as in index_once (memory)."""
+    cfg = load(REPO / "bench" / "conf" / "result_delivery.yaml")
+    index_once = load(REPO / "bench" / "conf" / "index_once.yaml")
+    assert [s.id for s in cfg.scenarios] == [s.id for s in index_once.scenarios]
+    assert len(cfg.scenarios) == 31
+    assert cfg.variants == ("polars_bio", "ballista", "ballista_flight_py", "ballista_flight_rs")
+    assert cfg.parallelism == (1, 2, 4, 8)
+    assert cfg.result_mode == "a" and cfg.warmup >= 1 and cfg.repeats == 5
+    assert cfg.seed == 20261130 and cfg.settle_s == 3.0
+    overlap_7_8 = next(s for s in cfg.scenarios if s.id == "overlap/7-8")
+    assert cfg.skip_reason(overlap_7_8, Block("polars_bio", 8))
+    assert not cfg.skip_reason(overlap_7_8, Block("ballista_flight_py", 8))
+
+
+def test_result_delivery_smoke_config_loads():
+    """The short run before the series: both flight variants at P = 1 and 8 on the largest
+    result (overlap 7-8), a result with empty partitions at P = 8 (overlap 1-2) and a single
+    stream (merge 5)."""
+    cfg = load(REPO / "bench" / "conf" / "result_delivery_smoke.yaml")
+    assert [s.id for s in cfg.scenarios] == ["overlap/7-8", "overlap/1-2", "merge/5"]
+    assert cfg.variants == ("ballista_flight_py", "ballista_flight_rs")
+    assert cfg.parallelism == (1, 8)
+    assert cfg.result_mode == "a" and cfg.warmup == 1 and cfg.repeats == 1

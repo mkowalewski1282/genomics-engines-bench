@@ -1,0 +1,21 @@
+# A short run of the flight variants before the result-delivery series (release binaries, real
+# data, the RAM checklist as for a series): does the largest result (overlap 7-8: 307 M rows,
+# ~15 GB) pass through both receivers at P = 1 and 8 without swap and with a valid warm-up
+# (checksum on the receiver's side), does a result with empty partitions at P = 8 (overlap 1-2)
+# and a single stream (merge 5) work. ~10-15 minutes.
+#   uv run python -m bench.orchestrator bench/conf/result_delivery_smoke.yaml
+# Then check bench/results/result_delivery_smoke/<time>/summary.md: every run valid,
+# pswpout_delta = 0.
+series: result_delivery_smoke
+scenarios:
+  - {op: overlap, pair: "7-8"}
+  - {op: overlap, pair: "1-2"}
+  - {op: merge, dataset: 5}
+variants: [ballista_flight_py, ballista_flight_rs]
+parallelism: [1, 8]
+repeats: 1
+warmup: 1
+control_repeats: 1
+settle_s: 3.0
+seed: 20261130
+result_mode: a

@@ -20,6 +20,7 @@ from pathlib import Path
 import pytest
 
 from bench import engines, metrics
+from bench.engines import PYTHON_RECEIVER_ENV
 from bench.config import Scenario
 from bench.cpus import NotEnoughCpus, cpus_for, read_layout
 from bench.procutil import EngineError
@@ -171,6 +172,61 @@ def test_ballista_pins_one_executor_per_cpu(laptop, tmp_path, monkeypatch):
         assert cmd.argv[:3] == ["taskset", "-c", "0,1"] and cmd.env["BIO_TARGET_PARTITIONS"] == "4"
     finally:
         ballista.stop()
+
+
+def _flight_engine(variant, laptop, tmp_path):
+    e = engine(variant, 2, laptop, tmp_path)
+    e.port = 50123
+    return e
+
+
+@pytest.mark.parametrize("result_mode", ["count", "checksum"])
+def test_rust_delivery_command_uses_stream_mode(result_mode, laptop, tmp_path):
+    """ballista_flight_rs: bench_client with its built-in Flight receiver, on the system core."""
+    cmd = _flight_engine("ballista_flight_rs", laptop, tmp_path).command(Scenario("overlap", "1-2"), result_mode)
+    assert cmd.argv[:3] == ["taskset", "-c", "0,1"]
+    assert cmd.argv[3].endswith("bench_client")
+    flag = cmd.argv.index("--result-mode")
+    assert cmd.argv[flag + 1] == f"stream-{result_mode}"
+    assert "--stream-to" not in cmd.argv
+    assert cmd.env["BALLISTA_SCHEDULER_URL"] == "df://localhost:50123"
+    assert cmd.env["BIO_INDEX_MODE"] == "shared" and cmd.env["BIO_OVERLAP_INDEX_SIDE"] == "smaller"
+
+
+@pytest.mark.parametrize("result_mode", ["count", "checksum"])
+def test_python_delivery_command_runs_the_flight_runner(result_mode, laptop, tmp_path):
+    """ballista_flight_py: the Python runner hosts the receiver and runs bench_client, on the
+    system core, with the cluster's environment."""
+    cmd = _flight_engine("ballista_flight_py", laptop, tmp_path).command(Scenario("overlap", "1-2"), result_mode)
+    assert cmd.argv[:3] == ["taskset", "-c", "0,1"]
+    assert cmd.argv[cmd.argv.index("-m") + 1] == "bench.runners.ballista_flight_runner"
+    assert cmd.argv[cmd.argv.index("--result-mode") + 1] == result_mode
+    assert cmd.argv[cmd.argv.index("--bench-client") + 1].endswith("bench_client")
+    assert cmd.env["BALLISTA_SCHEDULER_URL"] == "df://localhost:50123"
+    assert cmd.env["BIO_INDEX_MODE"] == "shared" and cmd.env["BIO_TARGET_PARTITIONS"] == "2"
+
+
+def test_python_receiver_returns_freed_memory(laptop, tmp_path):
+    """The Python receiver runs with the system allocator for Arrow and two glibc arenas: with
+    the defaults its process kept up to 1.9 GB of freed buffers at P = 8 (smoke run of
+    2026-11-30). The Rust receiver and the cluster keep the defaults; the settings are recorded."""
+    py = _flight_engine("ballista_flight_py", laptop, tmp_path)
+    rs = _flight_engine("ballista_flight_rs", laptop, tmp_path)
+    scenario = Scenario("overlap", "1-2")
+    assert {k: py.command(scenario, "count").env[k] for k in PYTHON_RECEIVER_ENV} == PYTHON_RECEIVER_ENV
+    assert PYTHON_RECEIVER_ENV == {"ARROW_DEFAULT_MEMORY_POOL": "system", "MALLOC_ARENA_MAX": "2"}
+    assert not set(PYTHON_RECEIVER_ENV) & set(rs.command(scenario, "count").env)
+    assert not set(PYTHON_RECEIVER_ENV) & set(py.env)
+    assert py.env_record().items() >= PYTHON_RECEIVER_ENV.items()
+    assert not set(PYTHON_RECEIVER_ENV) & set(rs.env_record())
+
+
+@pytest.mark.parametrize("variant", ["ballista_flight_py", "ballista_flight_rs"])
+def test_flight_variants_have_no_explain_run_and_no_full_mode(variant, laptop, tmp_path):
+    e = _flight_engine(variant, laptop, tmp_path)
+    assert e.explain_command(Scenario("overlap", "1-2"), tmp_path / "plan.txt", "count") is None
+    with pytest.raises(ValueError, match="result mode A"):
+        e.command(Scenario("overlap", "1-2"), "full")
 
 
 def test_ballista_keeps_at_least_two_target_partitions(laptop, tmp_path):

@@ -63,6 +63,10 @@ def check_tools(variants) -> None:
         raise ConfigError("taskset not found (package util-linux) - it pins engines to CPUs")
     if "sail" in variants and not _importable("pysail"):
         raise ConfigError("pysail is not importable - run 'uv sync'")
+    if "ballista_flight_py" in variants and not _importable("pyarrow.flight"):
+        raise ConfigError(
+            "pyarrow.flight is not importable - the Python receiver of ballista_flight_py needs it; run 'uv sync'"
+        )
 
 
 def check_swap(used: int) -> None:
