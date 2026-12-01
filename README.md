@@ -216,7 +216,9 @@ and without disk; `VARIANT_DELIVERY` in `bench/config.py`):
 
 The Python receiver runs with `ARROW_DEFAULT_MEMORY_POOL=system` and `MALLOC_ARENA_MAX=2`
 (`PYTHON_RECEIVER_ENV` in `bench/engines.py`, recorded with the run): with the default allocators
-it kept up to 1.9 GB of freed buffers at P = 8. Both receivers run on the system core, as the client of `ballista` does (polars-bio takes its
+it kept up to 1.9 GB of freed buffers at P = 8. The contig columns arrive as `string` (offsets and
+bytes): ballista-genomics sends view columns that way, a third fewer bytes than the `string_view`
+the kernels produce and polars-bio hands to its runner. Both receivers run on the system core, as the client of `ballista` does (polars-bio takes its
 result on the block's P CPUs). The measured runs count the received rows, the warm-up runs
 checksum them on the receiver's side, and every run checks the received rows against the rows the
 tasks report. Time runs from sending the query to the later of the last received batch and the
