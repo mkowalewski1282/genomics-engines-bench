@@ -1,45 +1,45 @@
 """Sail runner: a Spark Connect client connecting to the block's server
 (bench/runners/sail_server.py); one scenario in a fresh process.
 
-Always applyInArrow with pooled polars-bio contexts (sail_genomics.arrow, the `sail` variant).
-The function records phases from the inside (the time of the polars-bio calls) to a temporary
-file, which the runner sums after the query: `phases.pb_s`, `extra.udf_groups`.
+The query is that of engines/sail-genomics (`sail_genomics.build_query`): `mapInArrow` over the
+probe input, every task computing its part with the native module on the shared kernels
+(genomics-interval-kernels), the index built once per query in the server process. The indexed
+side of overlap is the client's choice (`--overlap-side`, the variants `sail` and `sail_right`).
 
-Time: from building the query (reading Parquet, grouping, applyInArrow) to the last result batch;
-excluding session startup and warm-up. The first RPC of a session is always `warm_up` (before
-the clock) — that is when Sail starts the session's driver and workers, so the startup of the
-session's "cluster" is also before the measurement.
+Result modes (`--result-mode`, as the other runners):
+- `count`, `checksum` (result mode A): the result stays in the tasks; every task returns one row
+  `{rows, checksum}`, the runner adds the rows up and the checksums modulo 2^64 (a u64 carried bit
+  for bit as Spark's `long`); in `count` the checksum is not computed (null);
+- `full`: every row of the result received and held, the checksum computed after the clock
+  (`extra.checksum_s`);
+- with `--stream` (the variant `sail_stream_py`): every row of the result is received while the
+  tasks compute and dropped table by table - counted (`count`) or checksummed on arrival
+  (`checksum`) - as ballista_flight_runner receives Ballista's stream; `extra.result_mode` is
+  `stream-count` or `stream-checksum`, `extra.receiver` is `python`.
 
-The result is received as Arrow tables through `client.to_table_as_iterator` — the same thing
-the public toLocalIterator uses, but without converting to Row objects — and kept in memory;
-the clock stops after the last batch and the checksum is computed afterwards (its time:
-`extra.checksum_s`). `phases.first_batch_s`: time to the first batch. Peak memory: the client
-process (with the held result), read before the checksum; the server's peak is measured by the
-orchestrator."""
+Time: from building the query to the last table received; excluding session startup and
+warm-up. The first RPC of a session is always `warm_up` (before the clock) — that is when Sail
+starts the session's driver and workers. The tables come from `client.to_table_as_iterator`
+(`sail_genomics.stream_tables`), the stream `toLocalIterator` uses, without converting to rows.
+`phases.first_batch_s`: time to the first table; with `--stream` also `phases.last_batch_s`,
+`extra.tables` and `extra.median_table_rows`. Peak memory: the client process; the server's peak
+is measured by the orchestrator."""
 
 from __future__ import annotations
 
-import os
+import statistics
 import sys
-import tempfile
 import time
 from pathlib import Path
 
-from bench.checksum import Checksum
+from bench.checksum import Checksum, format_checksum
 from bench.metrics import peak_rss, reset_peak_rss
-from bench.runners.common import main_guard, parse_scenario, report_line, require_paths, scenario_parser
+from bench.runners.common import (
+    add_result_mode, main_guard, parse_scenario, report_line, require_paths, scenario_parser,
+)
 
 PROG = "sail_runner"
-
-
-def iter_arrow(spark, df):
-    """The query result as consecutive Arrow tables (one per batch from the server)."""
-    import pyarrow as pa
-
-    client = spark.client
-    for item in client.to_table_as_iterator(df._plan.to_proto(client), df._plan.observations):
-        if isinstance(item, pa.Table):
-            yield item
+OVERLAP_SIDES = ("smaller", "right")
 
 
 def warm_up(spark) -> None:
@@ -48,44 +48,77 @@ def warm_up(spark) -> None:
     spark.range(1).count()
 
 
-def run(op: str, left: Path, right: Path | None, cols: tuple[str, str, str], remote: str) -> str:
+def mode_a_summary(tables) -> tuple[int, int, int]:
+    """Result mode A: (rows, checksum as u64, tasks) from the tasks' rows `{rows, checksum}`
+    (`sail_genomics.mode_a_totals`: the checksums are u64 values carried as i64)."""
+    import pyarrow as pa
+
+    from sail_genomics import mode_a_totals
+
+    table = pa.concat_tables(tables) if tables else None
+    if table is None or table.num_rows == 0:
+        return 0, 0, 0
+    rows, checksum = mode_a_totals(table)
+    return rows, checksum, table.num_rows
+
+
+def run(op: str, left: Path, right: Path | None, cols: tuple[str, str, str], remote: str,
+        result_mode: str, overlap_side: str, stream: bool) -> str:
     require_paths(left, right)
+    if stream and result_mode not in ("count", "checksum"):
+        raise ValueError(f"--stream takes the count or checksum of result mode A, not {result_mode!r}")
     from pyspark.sql import SparkSession
 
-    from sail_genomics import arrow as sail_arrow
+    from sail_genomics import build_query, stream_tables
 
-    fd, phase_log = tempfile.mkstemp(prefix="sail_phases_", suffix=".jsonl")
-    os.close(fd)
+    query_result = "rows" if stream or result_mode == "full" else result_mode
+    spark = SparkSession.builder.remote(remote).create()
     try:
-        spark = SparkSession.builder.remote(remote).create()
-        try:
-            warm_up(spark)
-            reset_peak_rss()
-            t0 = time.perf_counter()
-            df = sail_arrow.build_query(spark, op, left, right, cols, phase_log=phase_log)
-            tables = []
-            first_batch_s = None
-            for table in iter_arrow(spark, df):
+        warm_up(spark)
+        reset_peak_rss()
+        t0 = time.perf_counter()
+        df = build_query(spark, op, left, right, cols, result=query_result, overlap_side=overlap_side)
+        tables, sizes = [], []
+        checksum = Checksum(op) if stream and result_mode == "checksum" else None
+        first_batch_s = last_batch_s = None
+        for table in stream_tables(df):
+            now = time.perf_counter() - t0
+            first_batch_s = now if first_batch_s is None else first_batch_s
+            last_batch_s = now
+            if stream:
+                sizes.append(table.num_rows)
+                if checksum is not None:
+                    checksum.update(table)
+            else:
                 tables.append(table)
-                if first_batch_s is None:
-                    first_batch_s = time.perf_counter() - t0
-            t_total_s = time.perf_counter() - t0
-            peak_rss_bytes = peak_rss()  # before the checksum: its buffers do not inflate the peak
-        finally:
-            spark.stop()
-        t = time.perf_counter()
-        checksum = Checksum(op)
-        checksum.update_all(tables)
-        checksum_s = time.perf_counter() - t
-        phases = {"first_batch_s": t_total_s if first_batch_s is None else first_batch_s}
-        extra = {"checksum_s": checksum_s}
-        pb_s, calls = sail_arrow.read_phases(phase_log)
-        phases["pb_s"] = pb_s
-        extra["udf_groups"] = calls
+        t_total_s = time.perf_counter() - t0
+        peak_rss_bytes = peak_rss()  # before the checksum of mode full: its buffers do not inflate the peak
     finally:
-        os.unlink(phase_log)
+        spark.stop()
+    phases = {"first_batch_s": t_total_s if first_batch_s is None else first_batch_s}
+    # As the other runners: the checksum time after the clock (0 when it is computed inside it, or
+    # not at all) and the runner's mode.
+    extra: dict = {"overlap_side": overlap_side, "result_mode": result_mode, "checksum_s": 0.0}
+    if stream:
+        phases["last_batch_s"] = t_total_s if last_batch_s is None else last_batch_s
+        extra.update({
+            "result_mode": f"stream-{result_mode}", "receiver": "python", "tables": len(sizes),
+            "median_table_rows": statistics.median(sizes) if sizes else 0,
+        })
+        rows = sum(sizes)
+        hex_checksum = checksum.hex() if checksum is not None else None
+    elif result_mode == "full":
+        t = time.perf_counter()
+        full = Checksum(op)
+        full.update_all(tables)
+        extra["checksum_s"] = time.perf_counter() - t
+        rows, hex_checksum = full.rows, full.hex()
+    else:
+        rows, value, tasks = mode_a_summary(tables)
+        extra["tasks"] = tasks
+        hex_checksum = format_checksum(value) if result_mode == "checksum" else None
     return report_line(
-        rows=checksum.rows, checksum=checksum.hex(), t_total_s=t_total_s, peak_rss_bytes=peak_rss_bytes,
+        rows=rows, checksum=hex_checksum, t_total_s=t_total_s, peak_rss_bytes=peak_rss_bytes,
         phases=phases, extra=extra,
     )
 
@@ -93,8 +126,19 @@ def run(op: str, left: Path, right: Path | None, cols: tuple[str, str, str], rem
 def main(argv: list[str] | None = None) -> int:
     parser = scenario_parser(PROG, "One scenario in Sail (external server); result: one JSON line.")
     parser.add_argument("--remote", required=True, help="server address, e.g. sc://127.0.0.1:50051")
+    add_result_mode(parser)
+    parser.add_argument(
+        "--overlap-side", choices=OVERLAP_SIDES, default="smaller",
+        help="indexed side of overlap: smaller (default) or right (always df2)",
+    )
+    parser.add_argument(
+        "--stream", action="store_true",
+        help="receive every row while the tasks compute (with --result-mode count or checksum)",
+    )
     args = parse_scenario(parser, argv)
-    return main_guard(PROG, lambda: run(args.op, args.left, args.right, args.cols, args.remote))
+    return main_guard(PROG, lambda: run(
+        args.op, args.left, args.right, args.cols, args.remote, args.result_mode, args.overlap_side, args.stream,
+    ))
 
 
 if __name__ == "__main__":

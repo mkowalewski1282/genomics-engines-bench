@@ -33,7 +33,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from bench import logscan
-from bench.config import VARIANT_DELIVERY, VARIANT_ENV, Scenario
+from bench.config import SAIL_VARIANTS, VARIANT_DELIVERY, VARIANT_ENV, Scenario
 from bench.cpus import CpuLayout, control_cpus, cpus_for
 from bench.data.datasets import resolve
 from bench.procutil import EngineError, check_alive, free_port, wait_for_port
@@ -208,19 +208,17 @@ def ballista_binary(name: str, profile: str) -> Path:
 
 
 def ballista_sources(binary: str | None = None) -> list[Path]:
-    """Sources shared by the Ballista binaries: Cargo.toml, Cargo.lock, the Rust code in src/
-    (except src/bin/) and in vendor/ (manifests too) — without documentation, whose change does
-    not require a rebuild. With a binary name, its own entry point src/bin/<name>.rs is added:
-    cargo relinks only the binaries whose entry points changed, so other binaries' entry points
-    do not count."""
-    files = [BALLISTA_DIR / "Cargo.toml", BALLISTA_DIR / "Cargo.lock"]
+    """Sources shared by the Ballista binaries: Cargo.toml, Cargo.lock, build.rs and the Rust code
+    in src/ (except src/bin/) - without documentation, whose change does not require a rebuild.
+    The shared kernels (genomics-interval-kernels) are a git dependency pinned by rev: a new rev
+    changes Cargo.toml and Cargo.lock, which are tracked here. With a binary name, its own entry
+    point src/bin/<name>.rs is added: cargo relinks only the binaries whose entry points changed,
+    so other binaries' entry points do not count."""
+    files = [BALLISTA_DIR / "Cargo.toml", BALLISTA_DIR / "Cargo.lock", BALLISTA_DIR / "build.rs"]
     # The build configuration: the target CPU decides the COITree variant (`.cargo/config.toml`).
     files += [BALLISTA_DIR / ".cargo" / "config.toml", BALLISTA_DIR / "rust-toolchain.toml"]
     src, bin_dir = BALLISTA_DIR / "src", BALLISTA_DIR / "src" / "bin"
     files.extend(p for p in src.rglob("*.rs") if p.is_file() and bin_dir not in p.parents)
-    vendor = BALLISTA_DIR / "vendor"
-    files.extend(p for p in vendor.rglob("*.rs") if p.is_file())
-    files.extend(p for p in vendor.rglob("Cargo.toml") if p.is_file())
     if binary is not None:
         files.append(bin_dir / f"{binary}.rs")
     return [p for p in files if p.exists()]
@@ -481,23 +479,28 @@ class BallistaEngine:
 
 class SailEngine:
     """One Sail server process (local-cluster, P workers with 1 slot each) pinned to the block's
-    P CPUs (`cpus`); the client runner runs on the system core (`system`). The runner always
-    delivers the whole result (no result mode A)."""
+    P CPUs (`cpus`); the client runner runs on the system core (`system`). The tasks compute with
+    the shared kernels (engines/sail-genomics: mapInArrow and its native module).
 
-    supports_result_modes = False
+    `overlap_side`: the indexed side of overlap, chosen by the client (`smaller` - the input with
+    fewer rows, `right` - always df2; SAIL_VARIANTS). `delivery`: None - result mode A (one row
+    per task); "python" - every row of the result streamed to the runner, which counts it or
+    checksums it as it arrives (VARIANT_DELIVERY)."""
 
-    def __init__(self, parallelism: int, cpus, *, system, data_root: Path, log_dir: Path):
+    supports_result_modes = True
+
+    def __init__(self, parallelism: int, cpus, *, system, data_root: Path, log_dir: Path,
+                 overlap_side: str = "smaller", delivery: str | None = None):
         self.cpus, self.system = tuple(cpus), tuple(system)
         _require_cpus(parallelism, self.cpus)
         self.parallelism, self.data_root, self.log_dir = parallelism, data_root, log_dir
+        self.overlap_side, self.delivery = overlap_side, delivery
         self.proc: subprocess.Popen | None = None
         self.port: int | None = None
 
     def env_record(self) -> dict[str, str]:
-        """SAIL_* variables (local-cluster, P workers) and an explicit polars-bio thread count in
-        the server process — P, like the block's CPUs (without an explicit POLARS_MAX_THREADS the
-        server would use the default thread count of the whole machine)."""
-        return {**sail_env(self.parallelism), "POLARS_MAX_THREADS": str(self.parallelism)}
+        """SAIL_* variables of the server (local-cluster, P workers)."""
+        return sail_env(self.parallelism)
 
     def start(self) -> None:
         """Start the server; after a failure (e.g. a busy port) start again, on a new port, up to
@@ -547,12 +550,19 @@ class SailEngine:
         return ["sail_server"] if self.proc is not None and self.proc.poll() is not None else []
 
     def command(self, scenario: Scenario, result_mode: str = "full") -> Command:
-        return _python(
-            "bench.runners.sail_runner",
-            self.system,
-            [*scenario_args(scenario, self.data_root), "--remote", f"sc://127.0.0.1:{self.port}"],
-            {},
-        )
+        """The runner on the system core. With a delivery (mode stream) its `count` / `checksum`
+        is what it does with the delivered rows."""
+        args = [
+            *scenario_args(scenario, self.data_root), "--remote", f"sc://127.0.0.1:{self.port}",
+            "--result-mode", result_mode, "--overlap-side", self.overlap_side,
+        ]
+        if self.delivery is not None:
+            if result_mode not in ("count", "checksum"):
+                raise ValueError(
+                    f"delivery {self.delivery}: mode stream takes the count or checksum of result mode A, not {result_mode!r}"
+                )
+            args.append("--stream")
+        return _python("bench.runners.sail_runner", self.system, args, {})
 
     def explain_command(self, scenario: Scenario, target: Path, result_mode: str = "full") -> Command | None:
         return None
@@ -591,9 +601,9 @@ def make_engine(variant: str, parallelism: int, *, layout: CpuLayout, data_root:
             data_root=data_root, log_dir=log_dir, variant_env=VARIANT_ENV[variant],
             delivery=VARIANT_DELIVERY.get(variant),
         )
-    if variant == "sail":
+    if variant in SAIL_VARIANTS:
         return SailEngine(
             parallelism, cpus_for(layout, parallelism), system=layout.system, data_root=data_root,
-            log_dir=log_dir,
+            log_dir=log_dir, overlap_side=SAIL_VARIANTS[variant], delivery=VARIANT_DELIVERY.get(variant),
         )
     raise ValueError(f"unknown variant {variant!r}")

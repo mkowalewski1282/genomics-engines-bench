@@ -95,6 +95,7 @@ def test_ballista_binaries_and_variant_are_checked_for_every_ballista_variant(tm
     monkeypatch.setattr(preflight, "check_tools", lambda variants: None)
     monkeypatch.setattr(preflight, "require_ballista_binaries", lambda profile: checked.append("binaries"))
     monkeypatch.setattr(preflight, "require_ballista_variant", lambda profile: checked.append("variant"))
+    monkeypatch.setattr(preflight, "ballista_build_info", lambda profile: {"kernels_source": "git:abc"})
     cfg = parse({
         "series": "test", "scenarios": [{"op": "overlap", "pair": "1-2"}],
         "variants": [variant], "parallelism": [1], "seed": 1,
@@ -108,3 +109,49 @@ def test_preflight_requires_pyarrow_flight_for_the_python_receiver(monkeypatch):
     preflight.check_tools(["polars_bio", "ballista", "ballista_flight_rs"])
     with pytest.raises(ConfigError, match="pyarrow.flight"):
         preflight.check_tools(["ballista_flight_py"])
+
+
+GOOD_SAIL = {"version": "0.1.0", "release": True, "coitree_variant": "avx", "kernels_source": "git:abc"}
+GOOD_BALLISTA = {"coitrees_variant": "avx", "kernels_source": "git:abc"}
+
+
+def test_same_release_kernels_pass():
+    preflight.check_kernels(GOOD_SAIL, GOOD_BALLISTA)
+    preflight.check_kernels(None, GOOD_BALLISTA)
+
+
+@pytest.mark.parametrize("change, message", [
+    ({"release": False}, "debug build"),
+    ({"kernels_source": "path:/home/x/genomics-interval-kernels"}, "pinned commit"),
+    ({"coitree_variant": "basic"}, "COITree variant"),
+])
+def test_preflight_rejects_debug_or_path_build(change, message):
+    with pytest.raises(ConfigError, match=message):
+        preflight.check_kernels({**GOOD_SAIL, **change}, GOOD_BALLISTA)
+
+
+def test_preflight_rejects_kernel_rev_mismatch():
+    with pytest.raises(ConfigError, match="different kernels"):
+        preflight.check_kernels({**GOOD_SAIL, "kernels_source": "git:def"}, GOOD_BALLISTA)
+    with pytest.raises(ConfigError, match="pinned commit"):
+        preflight.check_kernels(GOOD_SAIL, {**GOOD_BALLISTA, "kernels_source": "path:/x"})
+
+
+@pytest.mark.parametrize("variant", ["sail", "sail_right", "sail_stream_py"])
+def test_sail_build_is_checked_for_every_sail_variant(variant, tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setattr(preflight, "check_swap", lambda used: None)
+    monkeypatch.setattr(preflight, "check_tools", lambda variants: None)
+    monkeypatch.setattr(preflight, "sail_build_info", lambda: GOOD_SAIL)
+    monkeypatch.setattr(preflight, "check_kernels", lambda sail, ballista: seen.append((sail, ballista)))
+    cfg = parse({
+        "series": "test", "scenarios": [{"op": "overlap", "pair": "1-2"}],
+        "variants": [variant], "parallelism": [1], "seed": 1,
+    })
+    preflight.run(cfg, "debug", layout(tmp_path, [[0, 1], [2, 3], [4, 5]]))
+    assert seen == [(GOOD_SAIL, None)]
+
+
+def test_sail_build_info_reads_the_installed_module():
+    info = preflight.sail_build_info()
+    assert set(info) == {"version", "release", "coitree_variant", "kernels_source"}

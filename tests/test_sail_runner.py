@@ -1,5 +1,6 @@
-"""Sail as a separate server process (local-cluster, P workers) and a client runner:
-the result agrees with polars-bio, and the protocol is the same as in bench_client."""
+"""Sail as a separate server process (local-cluster, P workers) and a client runner on the
+shared kernels: the result agrees with polars-bio in result mode A, in mode full and streamed,
+and the protocol is the same as in bench_client."""
 
 from __future__ import annotations
 
@@ -69,30 +70,89 @@ def test_sail_env_for_parallelism_3():
     }
 
 
-#: Phases and extras of the runner's JSON line.
-PHASE_KEYS = {"first_batch_s", "pb_s"}
-EXTRA_KEYS = {"checksum_s", "udf_groups"}
+def expected_report(op, expected) -> tuple[int, str]:
+    return sum(expected.values()), cs.format_checksum(cs.checksum_rows(op, expected.elements()))
 
 
 @pytest.mark.parametrize("op", OPS)
-def test_runner_matches_polars_bio(op, server, parquet_dirs, parquet_expected):
-    got = report(run_runner([*scenario_args(op, *parquet_dirs), "--remote", server.url]))
+def test_mode_a_matches_polars_bio(op, server, parquet_dirs, parquet_expected):
+    """Result mode A: the tasks' rows added up, the checksums read back as u64 and added."""
+    got = report(run_runner([*scenario_args(op, *parquet_dirs), "--remote", server.url, "--result-mode", "checksum"]))
     assert set(got) == PROTOCOL_KEYS
-    expected = parquet_expected[op]
-    assert got["rows"] == sum(expected.values())
-    assert got["checksum"] == cs.format_checksum(cs.checksum_rows(op, expected.elements()))
-    assert set(got["phases"]) == PHASE_KEYS and set(got["extra"]) == EXTRA_KEYS
-    assert got["t_total_s"] > 0 and got["extra"]["checksum_s"] > 0
+    assert (got["rows"], got["checksum"]) == expected_report(op, parquet_expected[op])
+    assert got["extra"]["tasks"] >= 1 and got["extra"]["overlap_side"] == "smaller"
     assert 0 < got["phases"]["first_batch_s"] <= got["t_total_s"]
-    # chr1, chr2, chr10, chrA: chromosomes with a non-empty left side
-    assert got["extra"]["udf_groups"] == 4 and got["phases"]["pb_s"] > 0
     assert got["peak_rss_bytes"] > 10 * 2**20
+
+
+@pytest.mark.parametrize("op", OPS)
+def test_count_mode_reports_rows_without_checksum(op, server, parquet_dirs, parquet_expected):
+    got = report(run_runner([*scenario_args(op, *parquet_dirs), "--remote", server.url, "--result-mode", "count"]))
+    assert got["rows"] == sum(parquet_expected[op].values()) and got["checksum"] is None
+
+
+@pytest.mark.parametrize("op", OPS)
+def test_full_mode_matches_polars_bio(op, server, parquet_dirs, parquet_expected):
+    got = report(run_runner([*scenario_args(op, *parquet_dirs), "--remote", server.url]))
+    assert (got["rows"], got["checksum"]) == expected_report(op, parquet_expected[op])
+    assert got["extra"]["checksum_s"] > 0
+
+
+@pytest.mark.parametrize("result_mode", ["count", "checksum"])
+@pytest.mark.parametrize("op", ["overlap", "merge"])
+def test_stream_counts_or_checksums_every_table(op, result_mode, server, parquet_dirs, parquet_expected):
+    """sail_stream_py: every row streamed to the runner and counted or checksummed on arrival."""
+    args = [*scenario_args(op, *parquet_dirs), "--remote", server.url, "--result-mode", result_mode, "--stream"]
+    got = report(run_runner(args))
+    rows, checksum = expected_report(op, parquet_expected[op])
+    assert got["rows"] == rows
+    assert got["checksum"] == (checksum if result_mode == "checksum" else None)
+    assert got["extra"]["result_mode"] == f"stream-{result_mode}" and got["extra"]["receiver"] == "python"
+    assert got["extra"]["tables"] >= 1 and got["extra"]["median_table_rows"] > 0
+    assert 0 < got["phases"]["first_batch_s"] <= got["phases"]["last_batch_s"] <= got["t_total_s"]
+
+
+def test_overlap_side_right_gives_the_same_result(server, parquet_dirs, parquet_expected):
+    args = [*scenario_args("overlap", *parquet_dirs), "--remote", server.url, "--result-mode", "checksum"]
+    got = report(run_runner([*args, "--overlap-side", "right"]))
+    assert (got["rows"], got["checksum"]) == expected_report("overlap", parquet_expected["overlap"])
+    assert got["extra"]["overlap_side"] == "right"
+
+
+def test_sail_runner_mode_a_sums_bits_as_u64():
+    """Two task rows whose u64 checksums are >= 2^63 arrive as negative longs; the runner adds
+    them as u64 values, modulo 2^64."""
+    import pyarrow as pa
+
+    from bench.runners.sail_runner import mode_a_summary
+
+    a, b = 2**63 + 5, 2**64 - 7
+    table = pa.table({"rows": pa.array([3, 4], pa.int64()), "checksum": pa.array([a - 2**64, b - 2**64], pa.int64())})
+    assert mode_a_summary([table]) == (7, (a + b) % 2**64, 2)
+    assert mode_a_summary([]) == (0, 0, 0)
+
+
+def test_stream_needs_a_mode_a_counterpart(server, parquet_dirs):
+    r = run_runner([*scenario_args("overlap", *parquet_dirs), "--remote", server.url, "--stream"])
+    assert r.returncode == 1 and "--stream" in r.stderr
+
+
+def test_sail_server_does_not_import_polars_bio():
+    """The server preloads the task functions and the native module; neither the polars-bio
+    library nor polars is loaded."""
+    code = (
+        "import sys; from bench.runners import sail_server; sail_server.preload(); "
+        "print('polars_bio' in sys.modules, 'polars' in sys.modules, 'sail_genomics._native' in sys.modules)"
+    )
+    out = subprocess.run([sys.executable, "-c", code], cwd=REPO, capture_output=True, text=True, check=True).stdout
+    assert out.split() == ["False", "False", "True"]
 
 
 def test_empty_result_reports_zero_rows(server, tmp_path):
     left = write_parts([("chrA", 10, 20), ("chrA", 30, 40)], tmp_path / "a")
     right = write_parts([("chrB", 10, 20), ("chrB", 30, 40)], tmp_path / "b")
-    got = report(run_runner(["--op", "overlap", "--left", str(left), "--right", str(right), "--remote", server.url]))
+    got = report(run_runner(["--op", "overlap", "--left", str(left), "--right", str(right), "--remote", server.url,
+                             "--result-mode", "checksum"]))
     assert (got["rows"], got["checksum"]) == (0, "0x0000000000000000")
     assert 0 <= got["phases"]["first_batch_s"] <= got["t_total_s"]
 
@@ -119,6 +179,7 @@ def test_server_keeps_exactly_n_workers(server, parquet_dirs):
         ["--op", "overlap", "--left", "x", "--remote", "sc://127.0.0.1:1"],
         ["--op", "merge", "--left", "x", "--right", "y", "--remote", "sc://127.0.0.1:1"],
         ["--op", "merge", "--left", "x", "--remote", "sc://127.0.0.1:1", "--path", "arrow"],
+        ["--op", "overlap", "--left", "x", "--right", "y", "--remote", "sc://127.0.0.1:1", "--overlap-side", "left"],
     ],
 )
 def test_runner_rejects_bad_arguments(args):

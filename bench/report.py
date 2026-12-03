@@ -27,6 +27,8 @@ VARIANT_STYLE = {
     "ballista_flight_py": ("#6250d6", "P"),
     "ballista_flight_rs": ("#d43d51", "X"),
     "sail": ("#1baf7a", "^"),
+    "sail_right": ("#0f7d8c", "<"),
+    "sail_stream_py": ("#7a9a1f", ">"),
 }
 VARIANT_ORDER = list(VARIANT_STYLE)
 SURFACE, INK, INK_MUTED, GRID = "#fcfcfb", "#0b0b0b", "#52514e", "#e4e3df"

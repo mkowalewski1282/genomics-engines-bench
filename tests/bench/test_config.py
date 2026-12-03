@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from bench.config import (
-    DEFAULT_PARALLELISM, VARIANT_DELIVERY, VARIANT_ENV, VARIANTS, Block, ConfigError, Scenario, blocks,
+    DEFAULT_PARALLELISM, SAIL_VARIANTS, VARIANT_DELIVERY, VARIANT_ENV, VARIANTS, Block, ConfigError, Scenario, blocks,
     check_data, load, parse, round_order,
 )
 from bench.data.datasets import DATASETS
@@ -144,7 +144,7 @@ def test_blocks_are_variants_times_parallelism():
     cfg = parse(raw(variants=["sail", "polars_bio", "ballista"], parallelism=_DELETE))
     assert VARIANTS == (
         "polars_bio", "ballista", "ballista_local", "ballista_right", "ballista_flight_py",
-        "ballista_flight_rs", "sail",
+        "ballista_flight_rs", "sail", "sail_right", "sail_stream_py",
     )
     assert blocks(cfg) == [Block(v, p) for v in ("polars_bio", "ballista", "sail") for p in (1, 2, 4, 8)]
     assert len(blocks(cfg)) == 12
@@ -325,7 +325,7 @@ def test_flight_variants_share_the_ballista_environment():
     input) and differ only in how the result reaches the client."""
     assert {"ballista_flight_py", "ballista_flight_rs"} <= set(VARIANTS)
     assert VARIANT_ENV["ballista_flight_py"] == VARIANT_ENV["ballista_flight_rs"] == VARIANT_ENV["ballista"]
-    assert VARIANT_DELIVERY == {"ballista_flight_py": "python", "ballista_flight_rs": "rust"}
+    assert VARIANT_DELIVERY == {"ballista_flight_py": "python", "ballista_flight_rs": "rust", "sail_stream_py": "python"}
 
 
 @pytest.mark.parametrize("variant", ["ballista_flight_py", "ballista_flight_rs"])
@@ -363,3 +363,52 @@ def test_result_delivery_smoke_config_loads():
     assert cfg.variants == ("ballista_flight_py", "ballista_flight_rs")
     assert cfg.parallelism == (1, 8)
     assert cfg.result_mode == "a" and cfg.warmup == 1 and cfg.repeats == 1
+
+
+def test_sail_stream_py_uses_stream_delivery():
+    """sail_stream_py is the sail engine with every row streamed to the Python runner, the
+    counterpart of ballista_flight_py: a delivery variant, so it needs result mode A."""
+    assert VARIANT_DELIVERY["sail_stream_py"] == VARIANT_DELIVERY["ballista_flight_py"] == "python"
+    assert SAIL_VARIANTS["sail_stream_py"] == SAIL_VARIANTS["sail"] == "smaller"
+    with pytest.raises(ConfigError, match="result_mode a"):
+        parse(raw(variants=["polars_bio", "sail_stream_py"], result_mode="full"))
+
+
+def test_sail_variants_choose_the_indexed_side_in_the_client():
+    """sail_right indexes df2 in overlap; the side is the client's argument, not a Ballista
+    environment variable."""
+    assert SAIL_VARIANTS == {"sail": "smaller", "sail_right": "right", "sail_stream_py": "smaller"}
+    assert not set(SAIL_VARIANTS) & set(VARIANT_ENV)
+
+
+def test_engines_compare_config_loads():
+    """The engines comparison series: the 31 scenarios of result_delivery in the same order, the
+    six variants at P = 1, 2, 4, 8 in result mode A; polars-bio overlap 7-8 at P = 8 skipped
+    (memory)."""
+    cfg = load(REPO / "bench" / "conf" / "engines_compare.yaml")
+    delivery = load(REPO / "bench" / "conf" / "result_delivery.yaml")
+    assert [s.id for s in cfg.scenarios] == [s.id for s in delivery.scenarios] and len(cfg.scenarios) == 31
+    assert cfg.variants == ("polars_bio", "ballista", "sail", "sail_right", "ballista_flight_py", "sail_stream_py")
+    assert cfg.parallelism == (1, 2, 4, 8)
+    assert cfg.result_mode == "a" and cfg.warmup >= 1 and cfg.repeats == 5 and cfg.settle_s == 3.0
+    overlap_7_8 = next(s for s in cfg.scenarios if s.id == "overlap/7-8")
+    assert cfg.skip_reason(overlap_7_8, Block("polars_bio", 8))
+    assert not cfg.skip_reason(overlap_7_8, Block("sail", 8))
+
+
+@pytest.mark.parametrize("name", ["engines_compare.yaml", "engines_compare_smoke.yaml"])
+def test_sail_right_only_for_overlap(name):
+    cfg = load(REPO / "bench" / "conf" / name)
+    for p in cfg.parallelism:
+        for s in cfg.scenarios:
+            reason = cfg.skip_reason(s, Block("sail_right", p))
+            assert bool(reason) == (s.op != "overlap"), (s.id, p)
+
+
+def test_engines_compare_smoke_config_loads():
+    """Three scenarios (overlap with empty partitions, nearest, two-phase merge), every variant of
+    the series, P = 1 and 4."""
+    cfg = load(REPO / "bench" / "conf" / "engines_compare_smoke.yaml")
+    series = load(REPO / "bench" / "conf" / "engines_compare.yaml")
+    assert [s.id for s in cfg.scenarios] == ["overlap/1-2", "nearest/3-7", "merge/5"]
+    assert cfg.variants == series.variants and cfg.parallelism == (1, 4) and cfg.result_mode == "a"
