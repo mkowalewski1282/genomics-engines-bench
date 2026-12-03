@@ -1,7 +1,7 @@
 """The orchestrator on real engines and a test dataset in the databio-8p layout (pair 1-2,
 dataset 1): all variants, P = 1 and 2, one run each, result mode A (the default: the reference
-validates the checksum, measured and control runs report rows only; Sail always delivers the
-whole result); block CPUs from this machine's layout (bench/cpus.py).
+validates the checksum, measured and control runs report rows only); block CPUs from this
+machine's layout (bench/cpus.py).
 
 Reference result: polars-bio on 1 partition. With polars-bio 0.36 all runs are expected to be
 valid, including polars-bio on multiple partitions, which in 0.28 computed merge and subtract
@@ -59,9 +59,9 @@ def series(data_root, tmp_path_factory):
 def test_every_planned_run_is_recorded(series):
     summary, df = series
     # reference: 5 scenarios (the overlap/1-2 control is among them); blocks: polars-bio, the
-    # five Ballista variants and Sail at P = 1 and 2, each with 2 control runs, a warm-up of the
-    # 5 scenarios (validating the checksum) and 5 measured runs
-    assert df.height == 5 + 14 * (2 + 5 + 5)
+    # five Ballista variants and the three Sail variants at P = 1 and 2, each with 2 control
+    # runs, a warm-up of the 5 scenarios (validating the checksum) and 5 measured runs
+    assert df.height == 5 + 18 * (2 + 5 + 5)
     assert summary.rows == df.height and not summary.failures
 
 
@@ -82,7 +82,8 @@ def test_rows_record_parallelism_cpus_and_smt(series):
         ("ballista", 1), ("ballista", 2), ("ballista_local", 1), ("ballista_local", 2),
         ("ballista_right", 1), ("ballista_right", 2), ("ballista_flight_py", 1),
         ("ballista_flight_py", 2), ("ballista_flight_rs", 1), ("ballista_flight_rs", 2),
-        ("sail", 1), ("sail", 2),
+        ("sail", 1), ("sail", 2), ("sail_right", 1), ("sail_right", 2),
+        ("sail_stream_py", 1), ("sail_stream_py", 2),
     }
     for row in df.iter_rows(named=True):
         if row["variant"] == CONTROL_VARIANT:
@@ -99,7 +100,7 @@ def test_partitions_follow_variant_and_parallelism(series):
     _, df = series
     partitions = {
         key: {json.loads(e)["target_partitions"] for e in group["extra"]}
-        for key, group in df.filter(pl.col("variant") != "sail").group_by(["variant", "parallelism"])
+        for key, group in df.filter(~pl.col("variant").str.starts_with("sail")).group_by(["variant", "parallelism"])
     }
     assert partitions == {
         (REFERENCE_VARIANT, 1): {1}, (CONTROL_VARIANT, 2): {2}, ("polars_bio", 1): {1},
@@ -115,12 +116,9 @@ def test_partitions_follow_variant_and_parallelism(series):
 def test_every_runner_reports_checksum_time_and_first_batch(series):
     """The checksum cost depends on the engine (Python or Rust); every runner reports it
     separately from t_total_s - in result mode A it is 0 (the checksum, if any, is computed
-    inside the timing), with the whole result (Sail) it is positive; the phase up to the first
-    batch fits within t_total_s."""
+    inside the timing); the phase up to the first batch fits within t_total_s."""
     _, df = series
     assert all(json.loads(e)["checksum_s"] >= 0 for e in df["extra"])
-    sail = df.filter(pl.col("variant") == "sail")
-    assert all(json.loads(e)["checksum_s"] > 0 for e in sail["extra"])
     first = [json.loads(p)["first_batch_s"] for p in df["phases"]]
     assert all(0 <= f <= t for f, t in zip(first, df["t_total_s"]))
 
@@ -180,17 +178,19 @@ def test_main_resolves_relative_data_root(data_root, tmp_path, monkeypatch):
 
 
 @pytest.mark.parallelism(2)
-def test_sail_reports_workers_and_phases(series):
-    """Every Sail session has P workers (Sail 0.7.3, 1 slot per worker); Sail measures polars-bio
-    time (4 chromosomes with a non-empty left side)."""
+def test_sail_reports_workers_tasks_and_side(series):
+    """Every Sail session has P workers (Sail 0.7.3, 1 slot per worker); in result mode A every
+    task returns one row; sail_right indexes df2 in overlap."""
     _, df = series
     sail = df.filter(pl.col("variant").str.starts_with("sail") & ~pl.col("is_control"))
-    assert set(sail["variant"]) == {"sail"}
+    assert set(sail["variant"]) == {"sail", "sail_right", "sail_stream_py"}
     for row in sail.iter_rows(named=True):
-        extra, phases = json.loads(row["extra"]), json.loads(row["phases"])
+        extra = json.loads(row["extra"])
         assert extra["sail_workers"] == row["parallelism"], row
-        assert phases["pb_s"] > 0 and extra["udf_groups"] == 4
-        assert "lock_wait_s" not in phases
+        assert extra["overlap_side"] == ("right" if row["variant"] == "sail_right" else "smaller")
+        if row["variant"] != "sail_stream_py":
+            # One row per task; merge returns one row, from its final task.
+            assert 1 <= extra["tasks"] <= row["parallelism"], row
 
 
 @pytest.mark.parallelism(2)
@@ -210,23 +210,21 @@ def test_ballista_index_build_is_measured(series):
 def test_result_mode_a_keeps_the_result_with_the_engine(series):
     """The reference carries the checksum; the measured and control runs of the engines with
     result mode A carry only the row count; the flight variants deliver every row to their
-    receiver, which counts them (stream-count) or, in the warm-up, checksums them; Sail delivers
-    the whole result."""
+    receiver, which counts them (stream-count) or, in the warm-up, checksums them."""
     _, df = series
     assert df.filter(pl.col("is_reference"))["checksum"].is_not_null().all()
-    engines = df.filter(~pl.col("is_reference") & (pl.col("variant") != "sail"))
+    engines = df.filter(~pl.col("is_reference"))
     assert engines.filter(pl.col("is_warmup"))["checksum"].is_not_null().all()
     measured = engines.filter(~pl.col("is_warmup"))
     assert measured["checksum"].is_null().all()
     modes = {
         (variant, json.loads(e)["result_mode"]) for variant, e in zip(measured["variant"], measured["extra"])
     }
-    stream = {"ballista_flight_py", "ballista_flight_rs"}
+    stream = {"ballista_flight_py", "ballista_flight_rs", "sail_stream_py"}
     assert {mode for variant, mode in modes if variant in stream} == {"stream-count"}
     assert {mode for variant, mode in modes if variant not in stream} == {"count"}
     receivers = {
         (variant, json.loads(e)["receiver"]) for variant, e in zip(measured["variant"], measured["extra"])
         if variant in stream
     }
-    assert receivers == {("ballista_flight_py", "python"), ("ballista_flight_rs", "rust")}
-    assert df.filter(pl.col("variant") == "sail")["checksum"].is_not_null().all()
+    assert receivers == {("ballista_flight_py", "python"), ("ballista_flight_rs", "rust"), ("sail_stream_py", "python")}

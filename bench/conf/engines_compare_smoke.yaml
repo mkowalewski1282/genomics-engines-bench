@@ -1,0 +1,23 @@
+# A short run of every variant of the engines comparison series before it (release builds,
+# real data, the RAM checklist as for a series): every engine and delivery on three scenarios -
+# overlap with empty partitions at P = 4 (1-2), nearest (3-7: the indexed path), merge (5: the
+# two phases) - at P = 1 and 4. About 10 minutes.
+#   uv run python -m bench.orchestrator bench/conf/engines_compare_smoke.yaml
+# Then check bench/results/engines_compare_smoke/<time>/summary.md: every run valid (the warm-up
+# runs validate the checksum against the reference), pswpout_delta = 0.
+series: engines_compare_smoke
+scenarios:
+  - {op: overlap, pair: "1-2"}
+  - {op: nearest, pair: "3-7"}
+  - {op: merge, dataset: 5}
+variants: [polars_bio, ballista, sail, sail_right, ballista_flight_py, ballista_flight_rs, sail_stream_py]
+parallelism: [1, 4]
+repeats: 1
+warmup: 1
+control_repeats: 1
+settle_s: 3.0
+seed: 20261203
+result_mode: a
+skip:
+  - {variant: sail_right, op: nearest, reason: "sail_right differs from sail only for overlap"}
+  - {variant: sail_right, op: merge, reason: "sail_right differs from sail only for overlap"}

@@ -9,6 +9,13 @@ subtract) on three engines at equal CPU budgets:
 - [Sail](https://github.com/lakehq/sail) 0.7, one local-cluster server with P workers, driven from
   PySpark ([sail-genomics](https://github.com/mkowalewski1282/sail-genomics)).
 
+Ballista and Sail compute with the same code:
+[genomics-interval-kernels](https://github.com/mkowalewski1282/genomics-interval-kernels) (the
+interval algorithms of polars-bio, the index built once per query, the planning of an operation,
+the row count and checksum of result mode A), pinned to the same commit in both submodules - the
+preflight checks it. Ballista runs the kernels as nodes of its distributed plans, Sail inside its
+`mapInArrow` tasks through the native module of sail-genomics.
+
 The repository contains the `bench/` tool (orchestrator, runners, validity rules, report) and its
 tests. The two engine repositories are git submodules under `engines/`; their own READMEs describe
 how each engine runs a query:
@@ -135,8 +142,9 @@ cd genomics-engines-bench
 ./setup.sh
 ```
 
-`setup.sh` initialises the submodules, creates the Python environment (`uv sync --locked`), builds
-the Ballista release binaries (`ballista_node`, `bench_client`; a cold build takes from about 15
+`setup.sh` initialises the submodules, creates the Python environment (`uv sync --locked`, which
+also builds the native module of sail-genomics in release mode: a cold build compiles DataFusion
+and takes about 30-40 minutes on 4 cores), builds the Ballista release binaries (`ballista_node`, `bench_client`; a cold build takes from about 15
 minutes to over an hour and uses one build job by default, because linking needs several GB of
 RAM) and downloads the databio-8p dataset into `~/bench_data` (or `$BENCH_DATA_ROOT`).
 
@@ -249,6 +257,93 @@ uv run python -m bench.orchestrator bench/conf/result_delivery.yaml
 uv run python -m bench.report bench/results/result_delivery/<timestamp>
 ```
 
+### Engines comparison series
+
+`bench/conf/engines_compare.yaml` runs the 31 scenarios of the index-once series with
+polars-bio, Ballista and Sail, both engines on the same kernels, at P = 1, 2, 4, 8 in result
+mode A, with two endpoints of the measurement (`VARIANT_ENDPOINT` in `bench/config.py`, the
+`endpoint` column of `summary.md`):
+
+| Endpoint | Variants | Where the clock stops | What the client has after the run |
+|---|---|---|---|
+| compute | `ballista`, `sail`, `sail_right` | every task has computed its part of the result and returned one row `{rows, checksum}` | the row count (and in the warm-up the checksum) of the result; no row of the result left the engine |
+| deliver to Python | `ballista_flight_py`, `sail_stream_py` | the last row of the result has reached the Python client process | the row count (checksum in the warm-up); every row passed through the client and was released |
+| deliver to Rust | `ballista_flight_rs` | the last row has reached bench_client's Rust receiver | as above, in Rust |
+| both, in-process | `polars_bio` | the last result batch has passed through the runner's Python process | as above: polars-bio computes in the client's own process, so its batches reach Python without a copy |
+
+No variant keeps the result after the run: the result of the largest scenarios (overlap 7-8 and
+8-7: 307 M rows, about 10 GB) does not fit in the memory of the validation machine. The
+`compute` endpoint measures the engine itself; the delivery endpoints add the transport of every
+row to the user's program. Sail has no Rust client (its query holds a Python function built by
+the PySpark client).
+
+The Sail variants (`SAIL_VARIANTS` and `VARIANT_DELIVERY` in `bench/config.py`) differ in
+arguments of the client runner (`bench/runners/sail_runner.py`), not in an environment:
+
+| Variant | Indexed side of overlap | Result | Counterpart |
+|---|---|---|---|
+| `sail` | the input with fewer rows (`--overlap-side smaller`) | result mode A: one row `{rows, checksum}` per task | `ballista` |
+| `sail_right` | df2 (`--overlap-side right`), as polars-bio; overlap only | as `sail` | `ballista_right` |
+| `sail_stream_py` | as `sail` | every row streamed to the runner over Spark Connect (`--stream`): counted, in the warm-up checksummed, table by table | `ballista_flight_py` |
+
+The series has `polars_bio`, `ballista`, `sail`, `sail_right`, `ballista_flight_py` and
+`sail_stream_py`: `ballista` against `sail` compares two engines computing with the same kernels;
+`ballista_flight_py` against `sail_stream_py` compares "compute and deliver every row to Python".
+About 4300 runs, 7-9 hours. Before it, `bench/conf/engines_compare_smoke.yaml` (every variant,
+three scenarios, P = 1 and 4, about 10 minutes) checks that every run is valid. Both follow the
+[Run protocol](#run-protocol), with release builds of both engines:
+
+```bash
+cd engines/ballista-genomics && CARGO_BUILD_JOBS=1 cargo build --release --bins && cd ../..
+CARGO_BUILD_JOBS=1 uv sync --locked
+uv run python -m bench.orchestrator bench/conf/engines_compare_smoke.yaml
+uv run python -m bench.orchestrator bench/conf/engines_compare.yaml
+uv run python -m bench.report bench/results/engines_compare/<timestamp>
+```
+
+The Sail server (`bench/runners/sail_server.py`) preloads the task functions and the native
+module of sail-genomics; neither polars-bio nor polars is loaded in it. The runner loads the
+native module before the clock as well. In result mode A a Sail run reports `extra.tasks` (the
+rows of the tasks; merge returns one row, from its final task); a `sail_stream_py` run reports
+`phases.last_batch_s`, `extra.tables` and `extra.median_table_rows`; every Sail run reports
+`extra.kernels_source`. `sail_stream_py` runs its receiver with the allocator settings of
+`ballista_flight_py` (`PYTHON_RECEIVER_ENV`).
+
+**Parts of the input in Sail.** Ballista splits the probe input into P equal row ranges; Sail
+splits it into groups of whole files by bytes. On databio-8p (8 equal files per dataset) Sail
+makes P equal parts at every P except for the two smallest datasets (probe of 2026-12-03, Sail
+0.7.3): dataset 1 (fBrain-DS14718, 1.7 MB) is read by 2 tasks at P = 4 and 8, dataset 2 (exons,
+3.8 MB) by 4 tasks at P = 8. The scenarios that probe them - nearest, coverage and subtract on
+1-2 and 2-1, merge 1 and 2, overlap 1-2 and 2-1 (overlap probes the larger input, exons; with
+`sail_right` overlap 1-2 probes fBrain) - run on fewer than P tasks in Sail at those P.
+
+**Engine differences.** Both engines run the same kernels from the same commit; around them they
+differ in (sail-genomics TECHNICAL.md, "Differences from ballista-genomics"):
+
+- the batches: both engines feed the kernels 8,192-row batches (Sail's 65,536-row batches are
+  pushed through the kernels in slices), but in mode `rows` Sail coalesces the result to
+  65,536-row tables (Sail passes the batches of a map function to Spark Connect as they are),
+  while Ballista streams the kernels' batches as they come;
+- chromosome strings: `Utf8` in Sail (Sail converts view types before map functions),
+  `Utf8View` in Ballista;
+- the parts of the probe input (above), and P = 1: one task in Sail, two partitions on one
+  executor in Ballista;
+- the index: built in memory by the first task in Sail, built into a file and mapped by every
+  executor in Ballista (index mode `shared`); its build time is reported only for Ballista
+  (`extra.index_build_s`);
+- merge phase 2: a full sort of the partial results in Sail (Sail drops a sort placed before a
+  map function), a k-way merge of the sorted parts in Ballista;
+- planning: in every Sail task, once on the Ballista scheduler;
+- delivery of the result (`sail_stream_py` vs `ballista_flight_py`): Ballista's tasks send their
+  batches over Arrow Flight, whose flow control holds a task back when the receiver is slower;
+  Sail passes the output of a map function to Spark Connect without such backpressure, so its
+  server holds every row produced and not yet delivered, and Spark Connect delivered about
+  2.5 M rows/s to the Python runner (subtract 5-1, 50.5 M rows: about 19 s in the stream against
+  about 2.4 s for `ballista_flight_py`). The two overlap scenarios with 307 M result rows
+  (7-8, 8-7, about 10 GB) therefore do not fit in the server's memory and are skipped for
+  `sail_stream_py` (probe of 2026-12-03: the server grew by 180-800 MB/s at P = 1-8, also with
+  a plain map function without the native module).
+
 ## Run protocol
 
 A series is a list of blocks, one per (engine, P). Each block follows the same protocol.
@@ -278,8 +373,11 @@ A series is a list of blocks, one per (engine, P). Each block follows the same p
 - **Preflight.** Before the first run the tool checks that the data of every scenario is present,
   that the CPU topology can be read and leaves P = 1 and the two control-run CPUs outside the
   system core, that swap is empty, that `taskset` is installed and `pysail` can be imported (series
-  with Sail), and that the Ballista binaries exist and are newer than their sources (series with
-  Ballista).
+  with Sail), that the Ballista binaries exist and are newer than their sources (series with
+  Ballista), and that the engines run the same kernels: `bench_client --version-info` and
+  `sail_genomics._native.build_info()` report the same `kernels_source` = `git:<rev>` (never a
+  local checkout of genomics-interval-kernels), and the native module is a release build with the
+  COITree variant of the Ballista binaries.
 
 Only valid runs enter the medians of the report. The scaling series is 12 blocks x 80 runs = 960
 runs plus 10 reference runs, about 1.5 hours; when every block repeats after control-run drift it
@@ -362,12 +460,14 @@ time against P for every variant of the series; hollow markers are SMT points. T
 ## Known limitations
 
 - **DataFusion versions differ during the transition.** polars-bio 0.37 runs its interval
-  algorithms on DataFusion 53 with `datafusion-bio-function-ranges` v0.24.0. Ballista runs on
-  DataFusion 55.2 with v0.25.0. The crate logic is identical; the difference is the port to
-  DataFusion 55. The asymmetry disappears once polars-bio ships DataFusion 55.
+  algorithms on DataFusion 53 with `datafusion-bio-function-ranges` v0.24.0. Ballista and Sail
+  (through genomics-interval-kernels) run on DataFusion 55.2 with v0.25.0. The crate logic is
+  identical; the difference is the port to DataFusion 55. The asymmetry disappears once polars-bio
+  ships DataFusion 55.
 - **Different clients.** Ballista's client is Rust (`bench_client`), Sail's is Python (PySpark over
-  Spark Connect), polars-bio runs in a Python process. Client start-up and result transfer differ,
-  and `t_total_s` includes them.
+  Spark Connect), polars-bio runs in a Python process. The start of the client process, its
+  imports and the Spark Connect session (Sail's warm-up query) are before the clock; the query
+  itself and the result transfer differ between the clients, and `t_total_s` includes them.
 - **Local mode only.** Everything runs on one machine; there is no network between nodes.
 - **SMT at P = 8 on a 6-core laptop.** Three of the eight CPUs are second threads of cores that
   already run another CPU of the block. Such points are marked in the tables and plots.
@@ -385,7 +485,8 @@ time against P for every variant of the series; hollow markers are SMT points. T
 ## Tests and CI
 
 The tests run the debug Ballista binaries (`setup.sh` builds only the release ones), so build
-them first; then run the tests without the real dataset:
+them first; `uv sync` builds the native module of sail-genomics. Then run the tests without the
+real dataset:
 
 ```bash
 (cd engines/ballista-genomics && cargo build --bins --locked)
@@ -398,7 +499,9 @@ the system core (P up to 2 there).
 
 ## Results
 
-The first scaling series on the validation machine (2026-11-18):
+The first scaling series on the validation machine (2026-11-18) measured the earlier Sail path
+(grouping by chromosome with `applyInArrow` and the polars-bio library inside the tasks), not the
+current one on the shared kernels:
 [summary.md](bench/results/scaling/20261118-213559/summary.md), the raw runs in `runs.parquet` and
 one plot per scenario in [plots/](bench/results/scaling/20261118-213559/plots/).
 

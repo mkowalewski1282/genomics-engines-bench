@@ -1,6 +1,9 @@
 """Checks before the first measurement of a series: the CPU topology can be read, at least
 P = 1 and the control run (2 CPUs) fit outside the system core, taskset and pysail are present,
-swap is empty, and the Ballista binaries exist and are fresh. Every error aborts the series
+swap is empty, the Ballista binaries exist and are fresh, and the engines run the same kernels:
+the native module of sail-genomics is a release build with the COITree variant of the Ballista
+binaries (of the polars-bio wheel), and both engines are built from the same pinned commit of
+genomics-interval-kernels (`git:<rev>`, never a local checkout). Every error aborts the series
 before the first measurement (exit code 2).
 A P larger than the CPU layout does not abort the series: preflight warns and the orchestrator
 skips those blocks with a stated reason (the default series is meant to run on a smaller
@@ -8,7 +11,10 @@ machine and show the gaps in the report)."""
 
 from __future__ import annotations
 
+import json
 import os
+import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -17,7 +23,10 @@ from pathlib import Path
 from bench import metrics
 from bench.config import ConfigError, SeriesConfig
 from bench.cpus import SYSFS_CPU, CpuLayout, TopologyError, control_cpus, max_parallelism, read_layout
-from bench.engines import CONTROL_THREADS, require_ballista_binaries, require_ballista_variant, uses_ballista
+from bench.engines import (
+    CONTROL_THREADS, POLARS_BIO_COITREES_VARIANT, ballista_build_info, require_ballista_binaries,
+    require_ballista_variant, uses_ballista,
+)
 
 
 def cpu_layout(sysfs: Path = SYSFS_CPU) -> CpuLayout:
@@ -61,11 +70,89 @@ def _importable(module: str) -> bool:
 def check_tools(variants) -> None:
     if shutil.which("taskset") is None:
         raise ConfigError("taskset not found (package util-linux) - it pins engines to CPUs")
-    if "sail" in variants and not _importable("pysail"):
+    if uses_sail(variants) and not _importable("pysail"):
         raise ConfigError("pysail is not importable - run 'uv sync'")
     if "ballista_flight_py" in variants and not _importable("pyarrow.flight"):
         raise ConfigError(
             "pyarrow.flight is not importable - the Python receiver of ballista_flight_py needs it; run 'uv sync'"
+        )
+
+
+def uses_sail(variants) -> bool:
+    return any(v.startswith("sail") for v in variants)
+
+
+def sail_build_info() -> dict:
+    """`sail_genomics._native.build_info()`, read in a separate process (the orchestrator does not
+    load the module)."""
+    code = "import json; from sail_genomics import _native; print(json.dumps(_native.build_info()))"
+    done = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=120, env=os.environ.copy()
+    )
+    if done.returncode != 0:
+        raise ConfigError(
+            "the native module of sail-genomics is not importable - run 'uv sync' (it builds the module): "
+            + done.stderr.strip()[-300:]
+        )
+    return json.loads(done.stdout)
+
+
+#: Manifests that pin genomics-interval-kernels, per engine (the submodules of this repository).
+KERNELS_MANIFESTS = {
+    "bench_client": Path(__file__).resolve().parent.parent / "engines" / "ballista-genomics" / "Cargo.toml",
+    "sail_genomics._native": Path(__file__).resolve().parent.parent / "engines" / "sail-genomics" / "native" / "Cargo.toml",
+}
+_KERNELS_REV = re.compile(r'genomics-interval-kernels = \{[^}\n]*rev = "([0-9a-f]{40})"')
+
+
+def pinned_kernels(manifest: Path) -> str | None:
+    """`git:<rev>` of genomics-interval-kernels pinned in a Cargo.toml (None: no pin found)."""
+    try:
+        match = _KERNELS_REV.search(manifest.read_text())
+    except OSError:
+        return None
+    return f"git:{match.group(1)}" if match else None
+
+
+def check_kernels(sail: dict | None, ballista: dict | None,
+                  pinned: dict[str, str | None] | None = None) -> None:
+    """The engines of a series run the same kernels: each one built from the pinned commit of
+    genomics-interval-kernels (`kernels_source` = `git:<rev>`), both from the same one; the
+    native module of sail-genomics built in release mode with the COITree variant of the Ballista
+    binaries (without Ballista in the series: of the polars-bio wheel). `pinned`: the
+    `git:<rev>` each engine's Cargo.toml pins (default: read from the submodules); a build of
+    another rev (e.g. a `[patch]` to another commit) is rejected too."""
+    if pinned is None:
+        pinned = {name: pinned_kernels(path) for name, path in KERNELS_MANIFESTS.items()}
+    for name, info in (("bench_client", ballista), ("sail_genomics._native", sail)):
+        if info is not None and not str(info.get("kernels_source", "")).startswith("git:"):
+            raise ConfigError(
+                f"{name} is built from {info.get('kernels_source')!r}, not from the pinned commit of "
+                "genomics-interval-kernels (git:<rev>) - rebuild it without the local [patch]"
+            )
+        expected = pinned.get(name)
+        if info is not None and expected is not None and info.get("kernels_source") != expected:
+            raise ConfigError(
+                f"{name} is built from {info.get('kernels_source')}, its Cargo.toml pins {expected} - rebuild it"
+            )
+    if sail is None:
+        return
+    if sail.get("release") is not True:
+        raise ConfigError(
+            "sail_genomics._native is a debug build - measurements need the release build of 'uv sync' "
+            "([tool.maturin] profile = release in engines/sail-genomics)"
+        )
+    expected = (ballista or {}).get("coitrees_variant") or POLARS_BIO_COITREES_VARIANT.get(platform.machine())
+    if expected is not None and sail.get("coitree_variant") != expected:
+        raise ConfigError(
+            f"sail_genomics._native uses the COITree variant {sail.get('coitree_variant')!r}, the other "
+            f"engines {expected!r} - rebuild it without RUSTFLAGS"
+        )
+    if ballista is not None and sail.get("kernels_source") != ballista.get("kernels_source"):
+        raise ConfigError(
+            f"the engines run different kernels: bench_client {ballista.get('kernels_source')}, "
+            f"sail_genomics._native {sail.get('kernels_source')} - pin the same rev of "
+            "genomics-interval-kernels in both submodules"
         )
 
 
@@ -83,9 +170,12 @@ def run(cfg: SeriesConfig, profile: str, layout: CpuLayout) -> list[int]:
     skipped = check_cpus(cfg, layout)
     check_swap(metrics.swap_used())
     check_tools(cfg.variants)
+    ballista = None
     if uses_ballista(cfg.variants):
         require_ballista_binaries(profile)
         require_ballista_variant(profile)
+        ballista = ballista_build_info(profile)
+    check_kernels(sail_build_info() if uses_sail(cfg.variants) else None, ballista)
     if skipped:
         print(
             f"warning: P = {', '.join(map(str, skipped))} exceed the {max_parallelism(layout)} CPUs "

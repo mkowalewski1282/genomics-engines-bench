@@ -251,6 +251,35 @@ def test_sail_engine_pins_server_to_the_block_cpus(laptop, tmp_path):
     assert sail.command(Scenario("overlap", "1-2")).argv[:3] == ["taskset", "-c", "0,1"]
 
 
+def _arg(argv, flag):
+    return argv[argv.index(flag) + 1]
+
+
+@pytest.mark.parametrize("variant, side, stream", [
+    ("sail", "smaller", False), ("sail_right", "right", False), ("sail_stream_py", "smaller", True),
+])
+def test_sail_variants_route_to_sail_engine(variant, side, stream, laptop, tmp_path):
+    """The sail variants run the Sail engine with result modes; the indexed side of overlap and
+    the delivery are arguments of the client runner, not environment variables."""
+    e = engine(variant, 2, laptop, tmp_path)
+    e.port = 50124
+    assert isinstance(e, engines.SailEngine) and e.supports_result_modes
+    cmd = e.command(Scenario("overlap", "1-2"), "checksum")
+    assert cmd.argv[cmd.argv.index("-m") + 1] == "bench.runners.sail_runner"
+    assert _arg(cmd.argv, "--result-mode") == "checksum" and _arg(cmd.argv, "--overlap-side") == side
+    assert ("--stream" in cmd.argv) == stream
+    assert not any(k.startswith(("BIO_", "POLARS_")) for k in cmd.env)
+    receiver = PYTHON_RECEIVER_ENV if stream else {}
+    assert e.env_record() == {**sail_env(2), **receiver}
+    # The Python receiver of sail_stream_py runs with the allocator settings of ballista_flight_py.
+    assert ({k: cmd.env.get(k) for k in PYTHON_RECEIVER_ENV} == PYTHON_RECEIVER_ENV) == stream
+    if stream:
+        with pytest.raises(ValueError, match="result mode A"):
+            e.command(Scenario("overlap", "1-2"), "full")
+    else:
+        assert _arg(e.command(Scenario("merge", "5"), "full").argv, "--result-mode") == "full"
+
+
 def test_ballista_dir_prefers_submodule(tmp_path, monkeypatch):
     """The benchmark repository has Ballista in the engines/ballista-genomics submodule; a
     single-repository layout has it in `ballista_genomics/` next to `bench/`. Missing binaries in
@@ -377,14 +406,14 @@ def test_sail_server_is_pinned_and_configured(machine, tmp_path):
             "SAIL_CLUSTER__WORKER_INITIAL_COUNT=2",
             "SAIL_CLUSTER__WORKER_TASK_SLOTS=1",
             "SAIL_EXECUTION__DEFAULT_PARALLELISM=2",
-            "POLARS_MAX_THREADS=2",
             "MPLBACKEND=Agg",
         } <= environ(pid)
+        assert not any(e.startswith("POLARS_") for e in environ(pid))
         cmd = engine.command(Scenario("overlap", "1-2"))
         assert cmd.argv[:6] == [
             "taskset", "-c", cpu_list(machine.system), sys.executable, "-m", "bench.runners.sail_runner",
         ]
-        assert cmd.argv[-2:] == ["--remote", f"sc://127.0.0.1:{engine.port}"]
+        assert cmd.argv[cmd.argv.index("--remote") + 1] == f"sc://127.0.0.1:{engine.port}"
         assert cmd.cwd == engines.REPO
     finally:
         engine.stop()
@@ -418,8 +447,6 @@ def _fake_ballista(tmp_path: Path) -> Path:
         (root / "src" / "bin" / f"{entry}.rs").write_text("// entry point\n")
     (root / "Cargo.toml").write_text("[package]\n")
     (root / "Cargo.lock").write_text("")
-    (root / "vendor" / "crate" / "src").mkdir(parents=True)
-    (root / "vendor" / "crate" / "PATCH.md").write_text("docs\n")
     (root / "target" / "debug").mkdir(parents=True)
     for name in ("ballista_node", "bench_client"):
         (root / "target" / "debug" / name).write_bytes(b"binary")
@@ -444,11 +471,20 @@ def test_stale_ballista_binary_is_rejected(tmp_path, monkeypatch):
     engines.require_ballista_binaries("debug")  # binaries newer than the sources
 
 
-def test_documentation_in_vendor_does_not_make_binaries_stale(tmp_path, monkeypatch):
+def test_ballista_freshness_tracks_cargo_lock(tmp_path, monkeypatch):
+    """The shared kernels are a git dependency pinned by rev: a new rev changes Cargo.lock, which
+    makes the binaries stale; documentation does not."""
     root = _fake_ballista(tmp_path)
     monkeypatch.setattr(engines, "BALLISTA_DIR", root)
-    _set_mtime(root / "vendor" / "crate" / "PATCH.md", 9_000_000_000)
+    _set_mtime(root / "src" / "lib.rs", 500_000)
+    for binary in (root / "target" / "debug").iterdir():
+        _set_mtime(binary, 1_000_000)
+    (root / "README.md").write_text("docs\n")
+    _set_mtime(root / "README.md", 9_000_000_000)
     engines.require_ballista_binaries("debug")
+    _set_mtime(root / "Cargo.lock", 2_000_000)
+    with pytest.raises(EngineError, match=r"older than .*Cargo\.lock"):
+        engines.require_ballista_binaries("debug")
 
 
 def test_other_binaries_entry_points_do_not_make_a_binary_stale(tmp_path, monkeypatch):
@@ -548,7 +584,26 @@ def test_env_records_list_what_the_tool_sets(laptop, tmp_path):
         "BIO_INDEX_MODE": "local", "BIO_OVERLAP_INDEX_SIDE": "smaller",
     }
     sail = engine("sail", 4, laptop, tmp_path).env_record()
-    assert sail["SAIL_CLUSTER__WORKER_INITIAL_COUNT"] == "4" and sail["POLARS_MAX_THREADS"] == "4"
+    assert sail == sail_env(4)  # no polars-bio in the server: no POLARS_MAX_THREADS
+
+
+def test_sail_server_gets_only_the_sail_variables(laptop, tmp_path, monkeypatch):
+    """sail_stream_py: the Python receiver settings go to the runner, not to the Sail server, so
+    the servers of sail and sail_stream_py run alike."""
+    started = []
+
+    def popen(argv, **kwargs):
+        started.append(kwargs["env"])
+        return _FakePopen(argv, **kwargs)
+
+    monkeypatch.setattr(engines.subprocess, "Popen", popen)
+    monkeypatch.setattr(engines, "wait_for_port", lambda *args, **kwargs: None)
+    for variant in ("sail", "sail_stream_py"):
+        engine(variant, 2, laptop, tmp_path).start()
+    sail, stream = started
+    assert {k: v for k, v in sail.items() if k.startswith("SAIL_")} == sail_env(2)
+    assert {k: v for k, v in stream.items() if k.startswith("SAIL_")} == sail_env(2)
+    assert not set(PYTHON_RECEIVER_ENV) & set(stream)
 
 
 def _fake_cluster(monkeypatch) -> list[_FakePopen]:
@@ -616,12 +671,6 @@ def test_result_mode_is_passed_to_the_runner(variant, laptop, tmp_path, monkeypa
         assert count.argv[-2:] == ["--result-mode", "count"]
     finally:
         eng.stop()
-
-
-def test_sail_always_delivers_the_full_result(laptop, tmp_path):
-    sail = engine("sail", 2, laptop, tmp_path)
-    assert not sail.supports_result_modes
-    assert "--result-mode" not in sail.command(Scenario("merge", "1"), "count").argv
 
 
 def test_ballista_log_metrics_include_index_build_time(laptop, tmp_path):

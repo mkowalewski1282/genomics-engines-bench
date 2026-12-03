@@ -713,6 +713,16 @@ def test_engine_versions_record_the_ballista_build(tmp_path, monkeypatch):
     assert json.loads(versions["bench_client_version_info"]) == {"coitrees_variant": "avx", "coalesce_enabled": False}
 
 
+def test_engine_versions_record_the_sail_build():
+    """For a series with Sail: the build information of the installed native module and its
+    SHA-256 sum."""
+    versions = orch.engine_versions("release", ballista=False, sail=True)
+    info = json.loads(versions["sail_genomics_build_info"])
+    assert info["release"] is True and info["kernels_source"].startswith("git:")
+    assert len(versions["sail_genomics_native_sha256"]) == 64
+    assert "sail_genomics_build_info" not in orch.engine_versions("release", ballista=False)
+
+
 def test_engine_versions_without_a_ballista_checkout(tmp_path, monkeypatch):
     """Uninitialized Ballista submodule (no Cargo.lock): a series without Ballista must start,
     and the Ballista versions are "unknown", not a FileNotFoundError."""

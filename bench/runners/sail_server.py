@@ -2,10 +2,11 @@
 client runners (bench/runners/sail_runner.py) connect through Spark Connect.
 
 The orchestrator sets the resources: pinning to P CPUs from the layout (taskset; bench/cpus.py)
-and the SAIL_* variables from `sail_env`. polars-bio is imported before startup so that the
-first function call does not pay for the import. The process ends on SIGTERM. The working
-directory must be the repository root — the applyInArrow functions from sail_genomics import
-modules by name in this process."""
+and the SAIL_* variables from `sail_env`. The task functions of engines/sail-genomics and its
+native module are imported before startup (`preload`), so that the first task does not pay for
+the import; neither the polars-bio library nor polars is loaded in this process. The process
+ends on SIGTERM. The task functions are pickled by reference to `sail_genomics.udf`, so the
+server runs in the environment where sail-genomics is installed."""
 
 from __future__ import annotations
 
@@ -44,13 +45,19 @@ def sail_env(parallelism: int) -> dict[str, str]:
     }
 
 
+def preload() -> None:
+    """The modules the tasks import: the task functions and the native module."""
+    import sail_genomics.udf  # noqa: F401
+    from sail_genomics import _native  # noqa: F401
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="sail_server", description="Spark Connect server (Sail) on 127.0.0.1."
     )
     parser.add_argument("--port", type=int, required=True)
     args = parser.parse_args(argv)
-    import polars_bio  # noqa: F401 — before startup; MPLBACKEND is set by bench/__init__.py
+    preload()
     from pysail.spark import SparkConnectServer
 
     server = SparkConnectServer("127.0.0.1", args.port)

@@ -20,14 +20,14 @@ from bench.ops import OPS, UNARY_OPS
 
 #: Series variants — compared at equal resources P: polars_bio — one process with P threads on
 #: P CPUs; ballista — P executors with 1 slot each, every one on a single CPU; sail — one server
-#: process with P workers of 1 slot each on P CPUs (applyInArrow with a pool of polars-bio
-#: contexts). ballista_local and ballista_right are the same Ballista engine with a different
-#: environment of all its processes and of the client (VARIANT_ENV). ballista_flight_py and
-#: ballista_flight_rs are the `ballista` engine with the result delivered to the client
-#: (VARIANT_DELIVERY).
+#: process with P workers of 1 slot each on P CPUs (mapInArrow with the native module of
+#: engines/sail-genomics on the shared kernels). ballista_local and ballista_right are the same
+#: Ballista engine with a different environment of all its processes and of the client
+#: (VARIANT_ENV). ballista_flight_py, ballista_flight_rs and sail_stream_py deliver the result
+#: to the client (VARIANT_DELIVERY). sail_right: sail with overlap indexing df2 (SAIL_VARIANTS).
 VARIANTS = (
     "polars_bio", "ballista", "ballista_local", "ballista_right", "ballista_flight_py",
-    "ballista_flight_rs", "sail",
+    "ballista_flight_rs", "sail", "sail_right", "sail_stream_py",
 )
 #: Environment of the Ballista variants (engines/ballista-genomics, src/dist_options.rs):
 #: `ballista` - the index is built once and shared through a file, overlap indexes the smaller
@@ -46,11 +46,35 @@ VARIANT_ENV: dict[str, dict[str, str]] = {
 #: polars-bio's runner receives its result; "rust" - received by bench_client's built-in
 #: receiver. In a result mode A series their measured runs count the delivered rows and their
 #: warm-up runs checksum them, on the receiver's side.
-VARIANT_DELIVERY: dict[str, str] = {"ballista_flight_py": "python", "ballista_flight_rs": "rust"}
+VARIANT_DELIVERY: dict[str, str] = {
+    "ballista_flight_py": "python", "ballista_flight_rs": "rust", "sail_stream_py": "python",
+}
+#: The Sail variants and the indexed side of overlap their client chooses (engines/sail-genomics,
+#: `build_query(overlap_side=...)`): `smaller` - the input with fewer rows by the Parquet
+#: footers, as `ballista`; `right` - always df2, as polars-bio and `ballista_right`. The side is
+#: an argument of the client runner, not an environment variable (VARIANT_ENV is Ballista's).
+#: sail_stream_py: as sail, every row streamed to the Python runner (Spark Connect), the
+#: counterpart of ballista_flight_py.
+SAIL_VARIANTS: dict[str, str] = {"sail": "smaller", "sail_right": "right", "sail_stream_py": "smaller"}
+#: Where the clock of a variant stops - the two endpoints of the benchmark:
+#: "compute" - the result is computed and stays in the engine: every task returns its row count
+#: (and in the warm-up its checksum), the client adds them up (result mode A); nothing of the
+#: result reaches the client;
+#: "deliver to Python" / "deliver to Rust" - every row of the result reaches a client process in
+#: that language, where it is counted (checksummed in the warm-up) and released, not kept;
+#: polars-bio computes in the client's own Python process: its result batches pass through Python
+#: without a copy and are counted and released, so it is both endpoints at once.
+VARIANT_ENDPOINT: dict[str, str] = {
+    "polars_bio": "compute, in-process Python",
+    "ballista": "compute", "ballista_local": "compute", "ballista_right": "compute",
+    "sail": "compute", "sail_right": "compute",
+    "ballista_flight_py": "deliver to Python", "sail_stream_py": "deliver to Python",
+    "ballista_flight_rs": "deliver to Rust",
+}
 #: How the runners deliver the result: "a" (result mode A) - the reference and warm-up runs
 #: report the row count and the checksum, the measured and control runs only the row count (the
 #: result stays with the engine); "full" - every run delivers the whole result and its checksum,
-#: as in the series before result mode A. Sail always delivers the whole result.
+#: as in the series before result mode A.
 RESULT_MODES = ("a", "full")
 #: Values of P of the default series; a P larger than the number of CPUs outside the system core
 #: is skipped by the orchestrator with a stated reason (bench/cpus.py).

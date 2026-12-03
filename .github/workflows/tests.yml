@@ -17,7 +17,9 @@ permissions:
 jobs:
   tests:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    # Two Rust projects with DataFusion on a cold cache: the Ballista binaries and the native
+    # module of sail-genomics (built by `uv sync`).
+    timeout-minutes: 90
     env:
       CARGO_TERM_COLOR: always
       # No debug info (the Ballista Cargo.toml already has debug = false; this guards against a
@@ -38,7 +40,9 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: engines/ballista-genomics -> target
+          workspaces: |
+            engines/ballista-genomics -> target
+            engines/sail-genomics/native -> target
           cache-on-failure: true
 
       # Debug binaries: the tests run them on small data; measurements use release builds.
@@ -56,6 +60,7 @@ jobs:
           enable-cache: true
           cache-python: true
 
+      # Also builds the native module of sail-genomics (maturin, release).
       - name: Python environment
         run: uv sync --locked
 

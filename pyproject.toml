@@ -11,7 +11,8 @@ dependencies = [
     "polars-bio==0.37.*",
     "pysail==0.7.*",
     "pyspark[connect]==4.2.*",
-    # The Sail integration (applyInArrow), from the engines/sail-genomics submodule.
+    # The Sail integration (mapInArrow and its native module on the shared kernels), from the
+    # engines/sail-genomics submodule.
     "sail-genomics",
     "polars>=2.1,<2.2",
     "pyarrow>=24,<25",

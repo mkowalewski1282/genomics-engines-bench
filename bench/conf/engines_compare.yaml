@@ -1,0 +1,95 @@
+# Engines comparison series: polars-bio, Ballista and Sail on the same kernels
+# (genomics-interval-kernels: the same index, planning, probe kernels and checksum in both
+# engines, the same pinned commit - checked by the preflight), at P = 1, 2, 4 and 8 CPUs.
+#   uv run python -m bench.orchestrator bench/conf/engines_compare.yaml
+# Report: uv run python -m bench.report bench/results/engines_compare/<time>
+# Before it: bench/conf/engines_compare_smoke.yaml (a short run of every variant).
+#
+# Two endpoints (bench/config.py, VARIANT_ENDPOINT): "compute" - the result is computed and stays
+# in the engine, the client gets only the tasks' row counts (result mode A); "deliver to Python" /
+# "deliver to Rust" - every row reaches a client process in that language, where it is counted
+# (checksummed in the warm-up) and released. No variant keeps the result after the run.
+#
+# Variants (bench/config.py, VARIANT_ENV, SAIL_VARIANTS and VARIANT_DELIVERY):
+#   polars_bio          one process with P threads on P CPUs; its runner takes every batch of
+#                       the result into Python;
+#   ballista            P executors with 1 slot each, index built once and shared through a file,
+#                       overlap indexes the smaller input; result mode A (the result stays on the
+#                       executors);
+#   sail                one Sail server with P workers of 1 slot each (mapInArrow with the native
+#                       module of engines/sail-genomics), index built once in the server process,
+#                       overlap indexes the smaller input; result mode A (one row per task);
+#   sail_right          as sail, overlap always indexes df2 (as polars-bio) - only overlap;
+#   ballista_flight_py  as ballista, every row delivered to a Python process (Arrow Flight);
+#   ballista_flight_rs  as ballista, every row delivered to bench_client's Rust receiver (Arrow
+#                       Flight); Sail has no Rust client (its query holds a Python function);
+#   sail_stream_py      as sail, every row delivered to the Python runner (Spark Connect).
+# What it shows: compute - ballista vs sail, two engines computing with the same kernels, next to
+# polars-bio; deliver to Python - ballista_flight_py vs sail_stream_py vs polars-bio; deliver to
+# Rust - ballista_flight_rs; sail_right - the effect of the indexed side in Sail.
+# The engines differ around the kernels (README, "Engine differences"): among others the size
+# of the result tables delivered by sail_stream_py (coalesced to 65,536 rows) and the parts of
+# the probe input (Sail reads datasets 1 and 2 with fewer than P tasks at P = 4 and 8 resp. 8;
+# README, "Parts of the input in Sail").
+#
+# Runs (bench/orchestrator.py, run_block): a block = 2·10 control runs + (1 warm-up + 5 rounds)
+# × 31 scenarios = 206 runs; sail_right blocks 2·10 + 6·6 = 56; 28 blocks = 24·206 + 4·56 =
+# 5168 runs (fewer the cells skipped below - polars_bio overlap 7-8 at P = 8, sail_stream_py
+# overlap 7-8 and 8-7, sail_right overlap 7-8 at P = 8 - and the P = 8 blocks on a machine
+# without 8 CPUs outside the system core), plus the reference runs. result_delivery ran ~3300
+# runs in 5-6 hours: expect 9-11 hours.
+series: engines_compare
+scenarios:
+  - {op: overlap, pair: "1-2"}
+  - {op: overlap, pair: "2-1"}
+  - {op: overlap, pair: "3-7"}
+  - {op: overlap, pair: "7-3"}
+  - {op: overlap, pair: "7-8"}
+  - {op: overlap, pair: "8-7"}
+  - {op: nearest, pair: "1-2"}
+  - {op: nearest, pair: "2-1"}
+  - {op: nearest, pair: "3-7"}
+  - {op: nearest, pair: "7-3"}
+  - {op: nearest, pair: "7-8"}
+  - {op: nearest, pair: "8-7"}
+  - {op: coverage, pair: "1-2"}
+  - {op: coverage, pair: "2-1"}
+  - {op: coverage, pair: "3-7"}
+  - {op: coverage, pair: "7-3"}
+  - {op: coverage, pair: "7-8"}
+  - {op: coverage, pair: "8-7"}
+  - {op: subtract, pair: "1-2"}
+  - {op: subtract, pair: "2-1"}
+  - {op: subtract, pair: "3-7"}
+  - {op: subtract, pair: "7-3"}
+  - {op: subtract, pair: "7-8"}
+  - {op: subtract, pair: "8-7"}
+  - {op: subtract, pair: "5-1"}
+  - {op: merge, dataset: 5}
+  - {op: merge, dataset: 1}
+  - {op: merge, dataset: 2}
+  - {op: merge, dataset: 3}
+  - {op: merge, dataset: 7}
+  - {op: merge, dataset: 8}
+variants: [polars_bio, ballista, sail, sail_right, ballista_flight_py, ballista_flight_rs, sail_stream_py]
+parallelism: [1, 2, 4, 8]
+repeats: 5
+warmup: 1
+control_repeats: 10
+# Pause before every run: lets WSL2 return memory to the host, which reduces control-run noise.
+settle_s: 3.0
+seed: 20261203
+result_mode: a
+skip:
+  - {variant: polars_bio, scenario: overlap/7-8, parallelism: 8,
+     reason: "memory trial of index_once: swapped out 7.3·10^2 MB and hit the memory guard at P = 8 on 5 GB"}
+  - {variant: sail_right, op: nearest, reason: "sail_right differs from sail only for overlap"}
+  - {variant: sail_right, op: coverage, reason: "sail_right differs from sail only for overlap"}
+  - {variant: sail_right, op: subtract, reason: "sail_right differs from sail only for overlap"}
+  - {variant: sail_right, op: merge, reason: "sail_right differs from sail only for overlap"}
+  - {variant: sail_stream_py, scenario: overlap/7-8,
+     reason: "Sail buffers the output of map functions without backpressure from the Spark Connect client: the server holds the rows not yet delivered (307 M rows, ~10 GB; delivery ~2.5 M rows/s); memory guard at P = 8 on 5 GB, the same growth at P = 1 (memory trial)"}
+  - {variant: sail_stream_py, scenario: overlap/8-7,
+     reason: "Sail buffers the output of map functions without backpressure from the Spark Connect client: the server holds the rows not yet delivered (307 M rows, ~10 GB; delivery ~2.5 M rows/s); memory guard at P = 8 on 5 GB (memory trial)"}
+  - {variant: sail_right, scenario: overlap/7-8, parallelism: 8,
+     reason: "memory trial: 8 tasks probing an index of ex-rna (about 257 result rows per probe row) add 3.2 GB to the server in the checksum warm-up at P = 8 on 5 GB, as ballista_right in index_once"}
