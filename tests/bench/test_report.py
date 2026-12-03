@@ -112,3 +112,18 @@ def test_every_variant_has_its_own_style():
     colors = [VARIANT_STYLE[v][0] for v in VARIANTS]
     markers = [VARIANT_STYLE[v][1] for v in VARIANTS]
     assert len(set(colors)) == len(VARIANTS) and len(set(markers)) == len(VARIANTS)
+
+
+def test_summary_names_the_endpoint_of_every_variant(tmp_path):
+    """summary.md says where the clock of every variant stops."""
+    from bench.report import _markdown
+
+    summary = pl.DataFrame({
+        "op": ["overlap", "overlap"], "pair": ["1-2", "1-2"], "variant": ["ballista", "sail_stream_py"],
+        "parallelism": [2, 2], "smt": [False, False], "n_valid": [5, 5], "median_s": [0.1, 0.2],
+        "min_s": [0.1, 0.2], "max_s": [0.1, 0.2], "speedup_self": [1.0, 1.0],
+        "speedup_vs_polars_bio_1": [1.0, 1.0], "missing_reason": [None, None],
+    })
+    text = _markdown(summary)
+    assert "| variant | endpoint | P |" in text
+    assert "| ballista | compute | 2 |" in text and "| sail_stream_py | deliver to Python | 2 |" in text

@@ -56,6 +56,21 @@ VARIANT_DELIVERY: dict[str, str] = {
 #: sail_stream_py: as sail, every row streamed to the Python runner (Spark Connect), the
 #: counterpart of ballista_flight_py.
 SAIL_VARIANTS: dict[str, str] = {"sail": "smaller", "sail_right": "right", "sail_stream_py": "smaller"}
+#: Where the clock of a variant stops - the two endpoints of the benchmark:
+#: "compute" - the result is computed and stays in the engine: every task returns its row count
+#: (and in the warm-up its checksum), the client adds them up (result mode A); nothing of the
+#: result reaches the client;
+#: "deliver to Python" / "deliver to Rust" - every row of the result reaches a client process in
+#: that language, where it is counted (checksummed in the warm-up) and released, not kept;
+#: polars-bio computes in the client's own Python process: its result batches pass through Python
+#: without a copy and are counted and released, so it is both endpoints at once.
+VARIANT_ENDPOINT: dict[str, str] = {
+    "polars_bio": "compute, in-process Python",
+    "ballista": "compute", "ballista_local": "compute", "ballista_right": "compute",
+    "sail": "compute", "sail_right": "compute",
+    "ballista_flight_py": "deliver to Python", "sail_stream_py": "deliver to Python",
+    "ballista_flight_rs": "deliver to Rust",
+}
 #: How the runners deliver the result: "a" (result mode A) - the reference and warm-up runs
 #: report the row count and the checksum, the measured and control runs only the row count (the
 #: result stays with the engine); "full" - every run delivers the whole result and its checksum,

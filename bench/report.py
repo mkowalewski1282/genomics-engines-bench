@@ -16,6 +16,7 @@ import matplotlib.pyplot as plt  # noqa: E402
 import polars as pl  # noqa: E402
 from matplotlib.lines import Line2D  # noqa: E402
 
+from bench.config import VARIANT_ENDPOINT  # noqa: E402
 from bench.results import SCHEMA, to_parquet  # noqa: E402
 
 #: A fixed colour and marker shape per variant (the colour follows the entity).
@@ -118,14 +119,23 @@ def _markdown(summary: pl.DataFrame) -> str:
         "A trailing `*` in the P column marks a point whose CPUs include SMT siblings "
         "(hollow marker in the plots). polars-bio at P = 1 is the single-threaded reference point."
     )
+    out += [
+        "",
+        "Endpoint - where the clock stops (bench/config.py, VARIANT_ENDPOINT): `compute` - the "
+        "result is computed and stays in the engine, the client gets only the row counts of the "
+        "tasks; `deliver to Python` / `deliver to Rust` - every row of the result reaches a client "
+        "process in that language and is counted there; polars-bio computes in the client's own "
+        "Python process, its batches pass through Python and are counted (both at once). No "
+        "variant keeps the result after the run.",
+    ]
     for (op, pair), part in summary.group_by(["op", "pair"], maintain_order=True):
         out += ["", f"## {op} {pair}", ""]
-        out.append("| variant | P | n valid | median [s] | min [s] | max [s] | speedup (self) | speedup vs polars-bio P=1 | note |")
-        out.append("|---|---|---|---|---|---|---|---|---|")
+        out.append("| variant | endpoint | P | n valid | median [s] | min [s] | max [s] | speedup (self) | speedup vs polars-bio P=1 | note |")
+        out.append("|---|---|---|---|---|---|---|---|---|---|")
         for r in part.iter_rows(named=True):
             p = f"{r['parallelism']}{'*' if r['smt'] else ''}"
             out.append(
-                f"| {r['variant']} | {p} | {r['n_valid']} | {_fmt(r['median_s'], '.3f')} | "
+                f"| {r['variant']} | {VARIANT_ENDPOINT.get(r['variant'], '-')} | {p} | {r['n_valid']} | {_fmt(r['median_s'], '.3f')} | "
                 f"{_fmt(r['min_s'], '.3f')} | {_fmt(r['max_s'], '.3f')} | "
                 f"{_fmt(r['speedup_self'], '.2f')} | {_fmt(r['speedup_vs_polars_bio_1'], '.2f')} | "
                 f"{r['missing_reason'] or ''} |"

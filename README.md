@@ -261,7 +261,23 @@ uv run python -m bench.report bench/results/result_delivery/<timestamp>
 
 `bench/conf/engines_compare.yaml` runs the 31 scenarios of the index-once series with
 polars-bio, Ballista and Sail, both engines on the same kernels, at P = 1, 2, 4, 8 in result
-mode A. The Sail variants (`SAIL_VARIANTS` and `VARIANT_DELIVERY` in `bench/config.py`) differ in
+mode A, with two endpoints of the measurement (`VARIANT_ENDPOINT` in `bench/config.py`, the
+`endpoint` column of `summary.md`):
+
+| Endpoint | Variants | Where the clock stops | What the client has after the run |
+|---|---|---|---|
+| compute | `ballista`, `sail`, `sail_right` | every task has computed its part of the result and returned one row `{rows, checksum}` | the row count (and in the warm-up the checksum) of the result; no row of the result left the engine |
+| deliver to Python | `ballista_flight_py`, `sail_stream_py` | the last row of the result has reached the Python client process | the row count (checksum in the warm-up); every row passed through the client and was released |
+| deliver to Rust | `ballista_flight_rs` | the last row has reached bench_client's Rust receiver | as above, in Rust |
+| both, in-process | `polars_bio` | the last result batch has passed through the runner's Python process | as above: polars-bio computes in the client's own process, so its batches reach Python without a copy |
+
+No variant keeps the result after the run: the result of the largest scenarios (overlap 7-8 and
+8-7: 307 M rows, about 10 GB) does not fit in the memory of the validation machine. The
+`compute` endpoint measures the engine itself; the delivery endpoints add the transport of every
+row to the user's program. Sail has no Rust client (its query holds a Python function built by
+the PySpark client).
+
+The Sail variants (`SAIL_VARIANTS` and `VARIANT_DELIVERY` in `bench/config.py`) differ in
 arguments of the client runner (`bench/runners/sail_runner.py`), not in an environment:
 
 | Variant | Indexed side of overlap | Result | Counterpart |

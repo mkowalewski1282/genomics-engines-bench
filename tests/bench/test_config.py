@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from bench.config import (
-    DEFAULT_PARALLELISM, SAIL_VARIANTS, VARIANT_DELIVERY, VARIANT_ENV, VARIANTS, Block, ConfigError, Scenario, blocks,
+    DEFAULT_PARALLELISM, SAIL_VARIANTS, VARIANT_DELIVERY, VARIANT_ENDPOINT, VARIANT_ENV, VARIANTS, Block, ConfigError, Scenario, blocks,
     check_data, load, parse, round_order,
 )
 from bench.data.datasets import DATASETS
@@ -388,7 +388,13 @@ def test_engines_compare_config_loads():
     cfg = load(REPO / "bench" / "conf" / "engines_compare.yaml")
     delivery = load(REPO / "bench" / "conf" / "result_delivery.yaml")
     assert [s.id for s in cfg.scenarios] == [s.id for s in delivery.scenarios] and len(cfg.scenarios) == 31
-    assert cfg.variants == ("polars_bio", "ballista", "sail", "sail_right", "ballista_flight_py", "sail_stream_py")
+    assert cfg.variants == (
+        "polars_bio", "ballista", "sail", "sail_right", "ballista_flight_py", "ballista_flight_rs", "sail_stream_py",
+    )
+    # Both endpoints: computation and delivery to a Python and to a Rust client.
+    assert {VARIANT_ENDPOINT[v] for v in cfg.variants} == {
+        "compute, in-process Python", "compute", "deliver to Python", "deliver to Rust",
+    }
     assert cfg.parallelism == (1, 2, 4, 8)
     assert cfg.result_mode == "a" and cfg.warmup >= 1 and cfg.repeats == 5 and cfg.settle_s == 3.0
     overlap_7_8 = next(s for s in cfg.scenarios if s.id == "overlap/7-8")
@@ -426,3 +432,12 @@ def test_engines_compare_smoke_config_loads():
     series = load(REPO / "bench" / "conf" / "engines_compare.yaml")
     assert [s.id for s in cfg.scenarios] == ["overlap/1-2", "nearest/3-7", "merge/5"]
     assert cfg.variants == series.variants and cfg.parallelism == (1, 4) and cfg.result_mode == "a"
+
+
+def test_every_variant_names_its_endpoint():
+    """Where the clock stops is part of every variant: compute, or delivery to a client language;
+    the delivery variants are exactly those with a delivery."""
+    assert set(VARIANT_ENDPOINT) == set(VARIANTS)
+    delivering = {v for v, e in VARIANT_ENDPOINT.items() if e.startswith("deliver")}
+    assert delivering == set(VARIANT_DELIVERY)
+    assert {VARIANT_ENDPOINT[v] for v, d in VARIANT_DELIVERY.items() if d == "rust"} == {"deliver to Rust"}
