@@ -304,8 +304,10 @@ makes P equal parts at every P except for the two smallest datasets (probe of 20
 **Engine differences.** Both engines run the same kernels from the same commit; around them they
 differ in (sail-genomics TECHNICAL.md, "Differences from ballista-genomics"):
 
-- the batch size of the kernels: 65,536 rows in Sail (its execution batch size, used by the
-  module too), DataFusion's default 8,192 in Ballista;
+- the batches: both engines feed the kernels 8,192-row batches (Sail's 65,536-row batches are
+  pushed through the kernels in slices), but in mode `rows` Sail coalesces the result to
+  65,536-row tables (Sail passes the batches of a map function to Spark Connect as they are),
+  while Ballista streams the kernels' batches as they come;
 - chromosome strings: `Utf8` in Sail (Sail converts view types before map functions),
   `Utf8View` in Ballista;
 - the parts of the probe input (above), and P = 1: one task in Sail, two partitions on one

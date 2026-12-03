@@ -1,0 +1,21 @@
+# Memory trial before the engines comparison series: the scenarios with the largest inputs and
+# results at P = 8 in the Sail variants, one run each, to find the cells that do not fit in the
+# memory of the validation machine (5 GB WSL2). A run that touches swap or hits the memory guard
+# marks its scenario for exclusion from engines_compare.yaml (skip, with the reason).
+#   uv run python -m bench.orchestrator bench/conf/engines_compare_memory.yaml
+# Then: bench/results/engines_compare_memory/<time>/runs.parquet - valid, invalid_reason,
+# pswpout_delta, peak_rss per run.
+series: engines_compare_memory
+scenarios:
+  - {op: overlap, pair: "7-8"}
+  - {op: overlap, pair: "8-7"}
+  - {op: subtract, pair: "5-1"}
+  - {op: merge, dataset: 5}
+variants: [sail, sail_stream_py]
+parallelism: [8]
+repeats: 1
+warmup: 1
+control_repeats: 1
+settle_s: 3.0
+seed: 20261203
+result_mode: a

@@ -20,10 +20,10 @@
 # What it shows: ballista vs sail - two engines computing with the same kernels (computation
 # only); ballista_flight_py vs sail_stream_py - compute and deliver to Python; sail_right - the
 # effect of the indexed side in Sail.
-# The engines differ around the kernels (README, "Engine differences"): among others the batch
-# size (65,536 rows in Sail, 8,192 in Ballista) and the parts of the probe input (Sail reads
-# datasets 1 and 2 with fewer than P tasks at P = 4 and 8 resp. 8; README, "Parts of the input
-# in Sail").
+# The engines differ around the kernels (README, "Engine differences"): among others the size
+# of the result tables delivered by sail_stream_py (coalesced to 65,536 rows) and the parts of
+# the probe input (Sail reads datasets 1 and 2 with fewer than P tasks at P = 4 and 8 resp. 8;
+# README, "Parts of the input in Sail").
 #
 # Runs (bench/orchestrator.py, run_block): a block = 2·10 control runs + (1 warm-up + 5 rounds)
 # × 31 scenarios = 206 runs; sail_right blocks 2·10 + 6·6 = 56; 24 blocks = 20·206 + 4·56 =
