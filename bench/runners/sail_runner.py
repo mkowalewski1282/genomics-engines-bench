@@ -18,7 +18,7 @@ Result modes (`--result-mode`, as the other runners):
   `stream-count` or `stream-checksum`, `extra.receiver` is `python`.
 
 Time: from building the query to the last table received; excluding session startup and
-warm-up. The first RPC of a session is always `warm_up` (before the clock) — that is when Sail
+warm-up, and the loading of the native module (`prepare`, before the clock). The first RPC of a session is always `warm_up` (before the clock) — that is when Sail
 starts the session's driver and workers. The tables come from `client.to_table_as_iterator`
 (`sail_genomics.stream_tables`), the stream `toLocalIterator` uses, without converting to rows.
 `phases.first_batch_s`: time to the first table; with `--stream` also `phases.last_batch_s`,
@@ -48,6 +48,16 @@ def warm_up(spark) -> None:
     spark.range(1).count()
 
 
+def prepare() -> dict:
+    """Before the clock: load the native module of sail-genomics (a large shared library with a
+    tokio runtime and DataFusion) in this process, as the other runners load their engine before
+    timing; the client uses it to choose the indexed side and the result schema. Returns its
+    build information (recorded with the run)."""
+    from sail_genomics import _native
+
+    return _native.build_info()
+
+
 def mode_a_summary(tables) -> tuple[int, int, int]:
     """Result mode A: (rows, checksum as u64, tasks) from the tasks' rows `{rows, checksum}`
     (`sail_genomics.mode_a_totals`: the checksums are u64 values carried as i64)."""
@@ -72,6 +82,7 @@ def run(op: str, left: Path, right: Path | None, cols: tuple[str, str, str], rem
     from sail_genomics import build_query, stream_tables
 
     query_result = "rows" if stream or result_mode == "full" else result_mode
+    build = prepare()
     spark = SparkSession.builder.remote(remote).create()
     try:
         warm_up(spark)
@@ -98,7 +109,10 @@ def run(op: str, left: Path, right: Path | None, cols: tuple[str, str, str], rem
     phases = {"first_batch_s": t_total_s if first_batch_s is None else first_batch_s}
     # As the other runners: the checksum time after the clock (0 when it is computed inside it, or
     # not at all) and the runner's mode.
-    extra: dict = {"overlap_side": overlap_side, "result_mode": result_mode, "checksum_s": 0.0}
+    extra: dict = {
+        "overlap_side": overlap_side, "result_mode": result_mode, "checksum_s": 0.0,
+        "kernels_source": build["kernels_source"],
+    }
     if stream:
         phases["last_batch_s"] = t_total_s if last_batch_s is None else last_batch_s
         extra.update({

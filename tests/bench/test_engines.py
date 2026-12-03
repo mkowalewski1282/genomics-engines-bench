@@ -269,7 +269,10 @@ def test_sail_variants_route_to_sail_engine(variant, side, stream, laptop, tmp_p
     assert _arg(cmd.argv, "--result-mode") == "checksum" and _arg(cmd.argv, "--overlap-side") == side
     assert ("--stream" in cmd.argv) == stream
     assert not any(k.startswith(("BIO_", "POLARS_")) for k in cmd.env)
-    assert e.env_record() == sail_env(2)
+    receiver = PYTHON_RECEIVER_ENV if stream else {}
+    assert e.env_record() == {**sail_env(2), **receiver}
+    # The Python receiver of sail_stream_py runs with the allocator settings of ballista_flight_py.
+    assert ({k: cmd.env.get(k) for k in PYTHON_RECEIVER_ENV} == PYTHON_RECEIVER_ENV) == stream
     if stream:
         with pytest.raises(ValueError, match="result mode A"):
             e.command(Scenario("overlap", "1-2"), "full")

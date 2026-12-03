@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -96,16 +97,43 @@ def sail_build_info() -> dict:
     return json.loads(done.stdout)
 
 
-def check_kernels(sail: dict | None, ballista: dict | None) -> None:
+#: Manifests that pin genomics-interval-kernels, per engine (the submodules of this repository).
+KERNELS_MANIFESTS = {
+    "bench_client": Path(__file__).resolve().parent.parent / "engines" / "ballista-genomics" / "Cargo.toml",
+    "sail_genomics._native": Path(__file__).resolve().parent.parent / "engines" / "sail-genomics" / "native" / "Cargo.toml",
+}
+_KERNELS_REV = re.compile(r'genomics-interval-kernels = \{[^}\n]*rev = "([0-9a-f]{40})"')
+
+
+def pinned_kernels(manifest: Path) -> str | None:
+    """`git:<rev>` of genomics-interval-kernels pinned in a Cargo.toml (None: no pin found)."""
+    try:
+        match = _KERNELS_REV.search(manifest.read_text())
+    except OSError:
+        return None
+    return f"git:{match.group(1)}" if match else None
+
+
+def check_kernels(sail: dict | None, ballista: dict | None,
+                  pinned: dict[str, str | None] | None = None) -> None:
     """The engines of a series run the same kernels: each one built from the pinned commit of
     genomics-interval-kernels (`kernels_source` = `git:<rev>`), both from the same one; the
     native module of sail-genomics built in release mode with the COITree variant of the Ballista
-    binaries (without Ballista in the series: of the polars-bio wheel)."""
+    binaries (without Ballista in the series: of the polars-bio wheel). `pinned`: the
+    `git:<rev>` each engine's Cargo.toml pins (default: read from the submodules); a build of
+    another rev (e.g. a `[patch]` to another commit) is rejected too."""
+    if pinned is None:
+        pinned = {name: pinned_kernels(path) for name, path in KERNELS_MANIFESTS.items()}
     for name, info in (("bench_client", ballista), ("sail_genomics._native", sail)):
         if info is not None and not str(info.get("kernels_source", "")).startswith("git:"):
             raise ConfigError(
                 f"{name} is built from {info.get('kernels_source')!r}, not from the pinned commit of "
                 "genomics-interval-kernels (git:<rev>) - rebuild it without the local [patch]"
+            )
+        expected = pinned.get(name)
+        if info is not None and expected is not None and info.get("kernels_source") != expected:
+            raise ConfigError(
+                f"{name} is built from {info.get('kernels_source')}, its Cargo.toml pins {expected} - rebuild it"
             )
     if sail is None:
         return

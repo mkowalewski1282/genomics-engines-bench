@@ -499,8 +499,10 @@ class SailEngine:
         self.port: int | None = None
 
     def env_record(self) -> dict[str, str]:
-        """SAIL_* variables of the server (local-cluster, P workers)."""
-        return sail_env(self.parallelism)
+        """SAIL_* variables of the server (local-cluster, P workers); with delivery to Python also
+        the receiver's allocator settings (PYTHON_RECEIVER_ENV, as ballista_flight_py)."""
+        receiver = PYTHON_RECEIVER_ENV if self.delivery == "python" else {}
+        return {**sail_env(self.parallelism), **receiver}
 
     def start(self) -> None:
         """Start the server; after a failure (e.g. a busy port) start again, on a new port, up to
@@ -562,7 +564,8 @@ class SailEngine:
                     f"delivery {self.delivery}: mode stream takes the count or checksum of result mode A, not {result_mode!r}"
                 )
             args.append("--stream")
-        return _python("bench.runners.sail_runner", self.system, args, {})
+        receiver = PYTHON_RECEIVER_ENV if self.delivery == "python" else {}
+        return _python("bench.runners.sail_runner", self.system, args, receiver)
 
     def explain_command(self, scenario: Scenario, target: Path, result_mode: str = "full") -> Command | None:
         return None

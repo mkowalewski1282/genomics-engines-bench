@@ -274,7 +274,7 @@ The series has `polars_bio`, `ballista`, `sail`, `sail_right`, `ballista_flight_
 `sail_stream_py`: `ballista` against `sail` compares two engines computing with the same kernels;
 `ballista_flight_py` against `sail_stream_py` compares "compute and deliver every row to Python".
 About 4300 runs, 7-9 hours. Before it, `bench/conf/engines_compare_smoke.yaml` (every variant,
-three scenarios, P = 1 and 4, 15-20 minutes) checks that every run is valid. Both follow the
+three scenarios, P = 1 and 4, about 10 minutes) checks that every run is valid. Both follow the
 [Run protocol](#run-protocol), with release builds of both engines:
 
 ```bash
@@ -286,9 +286,36 @@ uv run python -m bench.report bench/results/engines_compare/<timestamp>
 ```
 
 The Sail server (`bench/runners/sail_server.py`) preloads the task functions and the native
-module of sail-genomics; neither polars-bio nor polars is loaded in it. In result mode A a Sail
-run reports `extra.tasks` (the rows of the tasks); a `sail_stream_py` run reports
-`phases.last_batch_s`, `extra.tables` and `extra.median_table_rows`.
+module of sail-genomics; neither polars-bio nor polars is loaded in it. The runner loads the
+native module before the clock as well. In result mode A a Sail run reports `extra.tasks` (the
+rows of the tasks; merge returns one row, from its final task); a `sail_stream_py` run reports
+`phases.last_batch_s`, `extra.tables` and `extra.median_table_rows`; every Sail run reports
+`extra.kernels_source`. `sail_stream_py` runs its receiver with the allocator settings of
+`ballista_flight_py` (`PYTHON_RECEIVER_ENV`).
+
+**Parts of the input in Sail.** Ballista splits the probe input into P equal row ranges; Sail
+splits it into groups of whole files by bytes. On databio-8p (8 equal files per dataset) Sail
+makes P equal parts at every P except for the two smallest datasets (probe of 2026-12-03, Sail
+0.7.3): dataset 1 (fBrain-DS14718, 1.7 MB) is read by 2 tasks at P = 4 and 8, dataset 2 (exons,
+3.8 MB) by 4 tasks at P = 8. The scenarios that probe them - nearest, coverage and subtract on
+1-2 and 2-1, merge 1 and 2, overlap 1-2 and 2-1 (overlap probes the larger input, exons; with
+`sail_right` overlap 1-2 probes fBrain) - run on fewer than P tasks in Sail at those P.
+
+**Engine differences.** Both engines run the same kernels from the same commit; around them they
+differ in (sail-genomics TECHNICAL.md, "Differences from ballista-genomics"):
+
+- the batch size of the kernels: 65,536 rows in Sail (its execution batch size, used by the
+  module too), DataFusion's default 8,192 in Ballista;
+- chromosome strings: `Utf8` in Sail (Sail converts view types before map functions),
+  `Utf8View` in Ballista;
+- the parts of the probe input (above), and P = 1: one task in Sail, two partitions on one
+  executor in Ballista;
+- the index: built in memory by the first task in Sail, built into a file and mapped by every
+  executor in Ballista (index mode `shared`); its build time is reported only for Ballista
+  (`extra.index_build_s`);
+- merge phase 2: a full sort of the partial results in Sail (Sail drops a sort placed before a
+  map function), a k-way merge of the sorted parts in Ballista;
+- planning: in every Sail task, once on the Ballista scheduler.
 
 ## Run protocol
 
@@ -411,8 +438,9 @@ time against P for every variant of the series; hollow markers are SMT points. T
   identical; the difference is the port to DataFusion 55. The asymmetry disappears once polars-bio
   ships DataFusion 55.
 - **Different clients.** Ballista's client is Rust (`bench_client`), Sail's is Python (PySpark over
-  Spark Connect), polars-bio runs in a Python process. Client start-up and result transfer differ,
-  and `t_total_s` includes them.
+  Spark Connect), polars-bio runs in a Python process. The start of the client process, its
+  imports and the Spark Connect session (Sail's warm-up query) are before the clock; the query
+  itself and the result transfer differ between the clients, and `t_total_s` includes them.
 - **Local mode only.** Everything runs on one machine; there is no network between nodes.
 - **SMT at P = 8 on a 6-core laptop.** Three of the eight CPUs are second threads of cores that
   already run another CPU of the block. Such points are marked in the tables and plots.
@@ -444,7 +472,9 @@ the system core (P up to 2 there).
 
 ## Results
 
-The first scaling series on the validation machine (2026-11-18):
+The first scaling series on the validation machine (2026-11-18) measured the earlier Sail path
+(grouping by chromosome with `applyInArrow` and the polars-bio library inside the tasks), not the
+current one on the shared kernels:
 [summary.md](bench/results/scaling/20261118-213559/summary.md), the raw runs in `runs.parquet` and
 one plot per scenario in [plots/](bench/results/scaling/20261118-213559/plots/).
 

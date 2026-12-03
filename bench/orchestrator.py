@@ -176,10 +176,11 @@ def git_commit() -> str:
     return f"{head}-dirty" if git("status", "--porcelain", "--untracked-files=no") else head
 
 
-def engine_versions(profile: str, *, ballista: bool) -> dict[str, str]:
+def engine_versions(profile: str, *, ballista: bool, sail: bool = False) -> dict[str, str]:
     """Versions of the engines and libraries of a run; for a series with Ballista, the SHA-256
-    sums of the binaries (so it is known exactly what was measured). Without Cargo.lock (an
-    uninitialised Ballista submodule) the Ballista versions are "unknown" — a series without
+    sums of the binaries, for a series with Sail the build information and the SHA-256 sum of the
+    native module of sail-genomics (so it is known exactly what was measured). Without Cargo.lock
+    (an uninitialised Ballista submodule) the Ballista versions are "unknown" — a series without
     Ballista does not need its sources."""
     lock_file = BALLISTA_DIR / "Cargo.lock"
     lock = lock_file.read_text() if lock_file.is_file() else ""
@@ -209,11 +210,30 @@ def engine_versions(profile: str, *, ballista: bool) -> dict[str, str]:
             info = {"error": str(e)[:200]}
         versions["ballista_coitrees_variant"] = str(info.get("coitrees_variant", "unknown"))
         versions["bench_client_version_info"] = json.dumps(info, sort_keys=True)
+    if sail:
+        try:
+            info = preflight_checks.sail_build_info()
+        except (OSError, ValueError, subprocess.SubprocessError, preflight_checks.ConfigError) as e:
+            info = {"error": str(e)[:200]}
+        versions["sail_genomics_build_info"] = json.dumps(info, sort_keys=True)
+        versions["sail_genomics_native_sha256"] = native_module_sha256()
     return versions
 
 
+def native_module_sha256() -> str:
+    """SHA-256 of the native module of sail-genomics in the environment (found without importing it)."""
+    import importlib.util
+
+    package = importlib.util.find_spec("sail_genomics")
+    if package is None or not package.submodule_search_locations:
+        return "missing"
+    modules = sorted(Path(next(iter(package.submodule_search_locations))).glob("_native*.so"))
+    return hashlib.sha256(modules[0].read_bytes()).hexdigest() if modules else "missing"
+
+
 def _engine_mode(engine, result_mode: str) -> str:
-    """The result mode an engine can run: Sail always delivers the whole result."""
+    """The result mode an engine can run (every engine of the series has result modes; an engine
+    without them would deliver the whole result)."""
     return result_mode if engine.supports_result_modes else "full"
 
 
@@ -265,7 +285,9 @@ class _Series:
         self.env_records: dict[str, dict[str, str]] = {}
         self.failed_logs = 0
         self.git_commit = git_commit()
-        self.versions = json.dumps(engine_versions(profile, ballista=uses_ballista(cfg.variants)))
+        self.versions = json.dumps(engine_versions(
+            profile, ballista=uses_ballista(cfg.variants), sail=preflight_checks.uses_sail(cfg.variants),
+        ))
 
     def record_env(self, label: str, engine) -> None:
         """Environment variables set by the tool for a block → the series' env.json."""

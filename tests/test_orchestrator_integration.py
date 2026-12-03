@@ -189,7 +189,8 @@ def test_sail_reports_workers_tasks_and_side(series):
         assert extra["sail_workers"] == row["parallelism"], row
         assert extra["overlap_side"] == ("right" if row["variant"] == "sail_right" else "smaller")
         if row["variant"] != "sail_stream_py":
-            assert 1 <= extra["tasks"] <= row["parallelism"] + 1, row  # merge: P partial tasks + 1
+            # One row per task; merge returns one row, from its final task.
+            assert 1 <= extra["tasks"] <= row["parallelism"], row
 
 
 @pytest.mark.parallelism(2)

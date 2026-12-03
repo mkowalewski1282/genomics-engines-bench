@@ -81,6 +81,7 @@ def test_mode_a_matches_polars_bio(op, server, parquet_dirs, parquet_expected):
     assert set(got) == PROTOCOL_KEYS
     assert (got["rows"], got["checksum"]) == expected_report(op, parquet_expected[op])
     assert got["extra"]["tasks"] >= 1 and got["extra"]["overlap_side"] == "smaller"
+    assert got["extra"]["kernels_source"].startswith("git:")
     assert 0 < got["phases"]["first_batch_s"] <= got["t_total_s"]
     assert got["peak_rss_bytes"] > 10 * 2**20
 
@@ -130,6 +131,26 @@ def test_sail_runner_mode_a_sums_bits_as_u64():
     table = pa.table({"rows": pa.array([3, 4], pa.int64()), "checksum": pa.array([a - 2**64, b - 2**64], pa.int64())})
     assert mode_a_summary([table]) == (7, (a + b) % 2**64, 2)
     assert mode_a_summary([]) == (0, 0, 0)
+
+
+def test_native_module_is_loaded_before_the_clock(monkeypatch, tmp_path):
+    """`run` loads the native module (`prepare`) before it connects and starts the clock: its
+    load is not part of t_total_s."""
+    from bench.runners import sail_runner
+
+    calls = []
+
+    def fake_prepare():
+        calls.append("prepare")
+        raise RuntimeError("stop before connecting")
+
+    monkeypatch.setattr(sail_runner, "prepare", fake_prepare)
+    with pytest.raises(RuntimeError, match="stop before connecting"):
+        sail_runner.run("merge", tmp_path, None, ("contig", "pos_start", "pos_end"), "sc://127.0.0.1:1", "count", "smaller", False)
+    assert calls == ["prepare"]
+    code = "import sys; from bench.runners import sail_runner; sail_runner.prepare(); print('sail_genomics._native' in sys.modules)"
+    out = subprocess.run([sys.executable, "-c", code], cwd=REPO, capture_output=True, text=True, check=True).stdout
+    assert out.strip() == "True"
 
 
 def test_stream_needs_a_mode_a_counterpart(server, parquet_dirs):
