@@ -1,21 +1,35 @@
-# Memory trial before the engines comparison series: the scenarios with the largest inputs and
-# results at P = 8 in the Sail variants, one run each, to find the cells that do not fit in the
-# memory of the validation machine (5 GB WSL2). A run that touches swap or hits the memory guard
-# marks its scenario for exclusion from engines_compare.yaml (skip, with the reason).
+# Memory trial before the engines comparison series: the Sail cells with the largest inputs,
+# indexes and results, at P = 4 and 8, with the exclusions of engines_compare.yaml - one run each
+# (a warm-up with the checksum, a measured run counting rows), to check that the series' Sail
+# cells fit in the memory of the validation machine (5 GB WSL2) without swap. A run that swaps or
+# hits the memory guard marks its cell for exclusion from engines_compare.yaml (skip, with the
+# reason). Run it with the RAM checklist of a series.
 #   uv run python -m bench.orchestrator bench/conf/engines_compare_memory.yaml
 # Then: bench/results/engines_compare_memory/<time>/runs.parquet - valid, invalid_reason,
-# pswpout_delta, peak_rss per run.
+# pswpout_delta, base_rss and peak_rss per run.
 series: engines_compare_memory
 scenarios:
   - {op: overlap, pair: "7-8"}
   - {op: overlap, pair: "8-7"}
+  - {op: nearest, pair: "8-7"}
   - {op: subtract, pair: "5-1"}
+  - {op: subtract, pair: "8-7"}
   - {op: merge, dataset: 5}
-variants: [sail, sail_stream_py]
-parallelism: [8]
+variants: [sail, sail_right, sail_stream_py]
+parallelism: [4, 8]
 repeats: 1
 warmup: 1
 control_repeats: 1
 settle_s: 3.0
 seed: 20261203
 result_mode: a
+skip:
+  - {variant: sail_right, op: nearest, reason: "sail_right differs from sail only for overlap"}
+  - {variant: sail_right, op: subtract, reason: "sail_right differs from sail only for overlap"}
+  - {variant: sail_right, op: merge, reason: "sail_right differs from sail only for overlap"}
+  - {variant: sail_stream_py, scenario: overlap/7-8,
+     reason: "Sail buffers the output of map functions without backpressure from the Spark Connect client: the server holds the rows not yet delivered (307 M rows, ~10 GB; delivery ~2.5 M rows/s); memory guard at P = 8 on 5 GB, the same growth at P = 1 (memory trial)"}
+  - {variant: sail_stream_py, scenario: overlap/8-7,
+     reason: "Sail buffers the output of map functions without backpressure from the Spark Connect client: the server holds the rows not yet delivered (307 M rows, ~10 GB; delivery ~2.5 M rows/s); memory guard at P = 8 on 5 GB (memory trial)"}
+  - {variant: sail_right, scenario: overlap/7-8, parallelism: 8,
+     reason: "memory trial: 8 tasks probing an index of ex-rna (about 257 result rows per probe row) add 3.2 GB to the server in the checksum warm-up at P = 8 on 5 GB, as ballista_right in index_once"}

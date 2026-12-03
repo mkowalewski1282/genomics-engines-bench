@@ -587,6 +587,25 @@ def test_env_records_list_what_the_tool_sets(laptop, tmp_path):
     assert sail == sail_env(4)  # no polars-bio in the server: no POLARS_MAX_THREADS
 
 
+def test_sail_server_gets_only_the_sail_variables(laptop, tmp_path, monkeypatch):
+    """sail_stream_py: the Python receiver settings go to the runner, not to the Sail server, so
+    the servers of sail and sail_stream_py run alike."""
+    started = []
+
+    def popen(argv, **kwargs):
+        started.append(kwargs["env"])
+        return _FakePopen(argv, **kwargs)
+
+    monkeypatch.setattr(engines.subprocess, "Popen", popen)
+    monkeypatch.setattr(engines, "wait_for_port", lambda *args, **kwargs: None)
+    for variant in ("sail", "sail_stream_py"):
+        engine(variant, 2, laptop, tmp_path).start()
+    sail, stream = started
+    assert {k: v for k, v in sail.items() if k.startswith("SAIL_")} == sail_env(2)
+    assert {k: v for k, v in stream.items() if k.startswith("SAIL_")} == sail_env(2)
+    assert not set(PYTHON_RECEIVER_ENV) & set(stream)
+
+
 def _fake_cluster(monkeypatch) -> list[_FakePopen]:
     spawned: list[_FakePopen] = []
 

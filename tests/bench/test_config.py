@@ -396,13 +396,27 @@ def test_engines_compare_config_loads():
     assert not cfg.skip_reason(overlap_7_8, Block("sail", 8))
 
 
-@pytest.mark.parametrize("name", ["engines_compare.yaml", "engines_compare_smoke.yaml"])
+@pytest.mark.parametrize("name", ["engines_compare.yaml", "engines_compare_smoke.yaml", "engines_compare_memory.yaml"])
 def test_sail_right_only_for_overlap(name):
+    """sail_right runs overlap only; of overlap only 7-8 at P = 8 is skipped (memory, as
+    ballista_right in index_once)."""
     cfg = load(REPO / "bench" / "conf" / name)
     for p in cfg.parallelism:
         for s in cfg.scenarios:
             reason = cfg.skip_reason(s, Block("sail_right", p))
-            assert bool(reason) == (s.op != "overlap"), (s.id, p)
+            assert bool(reason) == (s.op != "overlap" or (s.id, p) == ("overlap/7-8", 8)), (s.id, p)
+
+
+def test_sail_stream_py_skips_the_results_sail_cannot_buffer():
+    """overlap 7-8 and 8-7 (307 M rows) are not streamed through Sail at any P; every other cell
+    of sail_stream_py runs."""
+    cfg = load(REPO / "bench" / "conf" / "engines_compare.yaml")
+    for p in cfg.parallelism:
+        for s in cfg.scenarios:
+            reason = cfg.skip_reason(s, Block("sail_stream_py", p))
+            assert bool(reason) == (s.id in ("overlap/7-8", "overlap/8-7")), (s.id, p)
+            if reason:
+                assert "backpressure" in reason
 
 
 def test_engines_compare_smoke_config_loads():

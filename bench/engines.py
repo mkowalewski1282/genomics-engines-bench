@@ -523,7 +523,8 @@ class SailEngine:
             self.proc = subprocess.Popen(
                 [*taskset(self.cpus), sys.executable, "-m", "bench.runners.sail_server",
                  "--port", str(self.port)],
-                cwd=REPO, env={**base_env(), **self.env_record()},
+                # The server gets only the SAIL_* variables; the receiver's settings are the runner's.
+                cwd=REPO, env={**base_env(), **sail_env(self.parallelism)},
                 stdout=f, stderr=subprocess.STDOUT,
             )
         try:

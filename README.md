@@ -317,7 +317,16 @@ differ in (sail-genomics TECHNICAL.md, "Differences from ballista-genomics"):
   (`extra.index_build_s`);
 - merge phase 2: a full sort of the partial results in Sail (Sail drops a sort placed before a
   map function), a k-way merge of the sorted parts in Ballista;
-- planning: in every Sail task, once on the Ballista scheduler.
+- planning: in every Sail task, once on the Ballista scheduler;
+- delivery of the result (`sail_stream_py` vs `ballista_flight_py`): Ballista's tasks send their
+  batches over Arrow Flight, whose flow control holds a task back when the receiver is slower;
+  Sail passes the output of a map function to Spark Connect without such backpressure, so its
+  server holds every row produced and not yet delivered, and Spark Connect delivered about
+  2.5 M rows/s to the Python runner (subtract 5-1, 50.5 M rows: about 19 s in the stream against
+  about 2.4 s for `ballista_flight_py`). The two overlap scenarios with 307 M result rows
+  (7-8, 8-7, about 10 GB) therefore do not fit in the server's memory and are skipped for
+  `sail_stream_py` (probe of 2026-12-03: the server grew by 180-800 MB/s at P = 1-8, also with
+  a plain map function without the native module).
 
 ## Run protocol
 
