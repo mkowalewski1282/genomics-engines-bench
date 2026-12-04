@@ -279,9 +279,10 @@ the PySpark client).
 
 Since genomics-interval-kernels c50977d (2026-12-04) subtract reads the union of df2's intervals
 (sorted, merged with the touching rule of `strict`) instead of querying a tree of the raw intervals
-and sorting the hits for every probe row: the same results, subtract several times faster in both
-engines (P = 4: subtract 7-8 about 3.1 s to 0.7 s). Subtract times of series before it are not
-comparable with later ones.
+and sorting the hits for every probe row: the same results, subtract faster in both engines
+(orientational A/B at P = 4: subtract 7-8 and 8-7 about 3-4 times, 5-1 by 24-38%, the other
+subtract scenarios by 10-40%). Subtract times of series before it are not comparable with later
+ones.
 
 The Sail variants (`SAIL_VARIANTS` and `VARIANT_DELIVERY` in `bench/config.py`) differ in
 arguments of the client runner (`bench/runners/sail_runner.py`), not in an environment:
