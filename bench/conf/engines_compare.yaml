@@ -27,6 +27,7 @@
 # What it shows: compute - ballista vs sail, two engines computing with the same kernels, next to
 # polars-bio; deliver to Python - ballista_flight_py vs sail_stream_py vs polars-bio; deliver to
 # Rust - ballista_flight_rs; sail_right - the effect of the indexed side in Sail.
+# Kernels c50977d: subtract on the union of df2's intervals (README, after the endpoint table).
 # The engines differ around the kernels (README, "Engine differences"): among others the size
 # of the result tables delivered by sail_stream_py (coalesced to 65,536 rows) and the parts of
 # the probe input (Sail reads datasets 1 and 2 with fewer than P tasks at P = 4 and 8 resp. 8;
