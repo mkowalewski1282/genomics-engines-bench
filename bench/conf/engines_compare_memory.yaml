@@ -7,6 +7,8 @@
 #   uv run python -m bench.orchestrator bench/conf/engines_compare_memory.yaml
 # Then: bench/results/engines_compare_memory/<time>/runs.parquet - valid, invalid_reason,
 # pswpout_delta, base_rss and peak_rss per run.
+# sail_flight_py (result over Arrow Flight, flow control) runs every cell, overlap 7-8 and 8-7
+# included: its server should stay near sail's memory, not sail_stream_py's.
 series: engines_compare_memory
 scenarios:
   - {op: overlap, pair: "7-8"}
@@ -15,7 +17,7 @@ scenarios:
   - {op: subtract, pair: "5-1"}
   - {op: subtract, pair: "8-7"}
   - {op: merge, dataset: 5}
-variants: [sail, sail_right, sail_stream_py]
+variants: [sail, sail_right, sail_stream_py, sail_flight_py]
 parallelism: [4, 8]
 repeats: 1
 warmup: 1

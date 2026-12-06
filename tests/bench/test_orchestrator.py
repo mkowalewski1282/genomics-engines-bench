@@ -999,7 +999,8 @@ def test_full_series_never_asks_for_another_mode(tmp_path):
 def _alive(pid: int) -> bool:
     try:
         state = Path(f"/proc/{pid}/stat").read_text().split(")")[-1].split()[0]
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):
+        # ProcessLookupError: the process was reaped between opening its stat file and reading it.
         return False
     return state != "Z"
 
@@ -1016,3 +1017,36 @@ def test_execute_kills_what_the_runner_left_behind(tmp_path):
     while _alive(child) and time.monotonic() < deadline:
         time.sleep(0.05)
     assert not _alive(child), f"process {child} outlived its runner"
+
+
+def test_narrow_variants_keeps_the_yaml_order(tmp_path):
+    """`--variants` narrows the series' variants; the order stays that of the YAML file."""
+    cfg = config()
+    narrowed = orch.narrow_variants(cfg, "ballista,polars_bio")
+    assert narrowed.variants == ("polars_bio", "ballista")
+    assert orch.narrow_variants(cfg, " polars_bio ").variants == ("polars_bio",)
+
+
+@pytest.mark.parametrize("requested", ["sail", "nonsense", "", "polars_bio,"])
+def test_narrow_variants_rejects_variants_outside_the_series(requested):
+    with pytest.raises(orch.ConfigError):
+        orch.narrow_variants(config(), requested)
+
+
+def test_main_rejects_an_unknown_variant_with_code_2(tmp_path, capsys):
+    cfg = tmp_path / "series.yaml"
+    cfg.write_text(yaml.safe_dump({
+        "series": "s", "scenarios": [{"op": "overlap", "pair": "1-2"}],
+        "control": {"op": "overlap", "pair": "1-2"},
+        "variants": ["polars_bio"], "parallelism": [1], "seed": 1,
+    }))
+    assert orch.main([str(cfg), "--variants", "sail", "--results-dir", str(tmp_path / "results")]) == 2
+    assert "--variants" in capsys.readouterr().err
+    assert not (tmp_path / "results").exists()
+
+
+def test_series_records_the_variants_filter(tmp_path):
+    summary = run(tmp_path, orch.narrow_variants(config(), "polars_bio"), variants_filter=("polars_bio",))
+    env = json.loads((summary.directory / "env.json").read_text())
+    assert env["--variants"] == {"variants": "polars_bio"}
+    assert "ballista P=1" not in env

@@ -13,6 +13,7 @@ missing binaries (before the first measurement)."""
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import datetime as dt
 import hashlib
 import itertools
@@ -598,6 +599,19 @@ def _new_directory(results_dir: Path, series: str) -> Path:
             continue
 
 
+def narrow_variants(cfg: SeriesConfig, requested: str) -> SeriesConfig:
+    """`cfg` with only the variants named in `requested` (comma-separated, `--variants`), in the order
+    of the series' YAML file. A variant the series does not have is a ConfigError; skips of the
+    variants left out no longer apply."""
+    names = [name.strip() for name in requested.split(",")]
+    if not names or any(not name for name in names):
+        raise ConfigError(f"--variants: expected comma-separated variant names, got {requested!r}")
+    unknown = [name for name in names if name not in cfg.variants]
+    if unknown:
+        raise ConfigError(f"--variants: {', '.join(unknown)} not among the series' variants {list(cfg.variants)}")
+    return dataclasses.replace(cfg, variants=tuple(v for v in cfg.variants if v in names))
+
+
 def run_series(
     cfg: SeriesConfig,
     *,
@@ -609,11 +623,13 @@ def run_series(
     probe: Probe | None = None,
     mem_floor: int = MEM_FLOOR_BYTES,
     out: Callable[[str], None] = _print,
+    variants_filter: tuple[str, ...] | None = None,
 ) -> SeriesSummary:
     """A series: the reference run, then blocks (a block with drift is repeated once; a block
     with a P larger than the CPU layout is skipped with a stated reason). Rows go to runs.jsonl
     after every block, and at the end — also after an interruption — to runs.parquet. `layout`:
-    the CPU layout (by default read from this machine)."""
+    the CPU layout (by default read from this machine). `variants_filter`: the variants `--variants`
+    kept (recorded in env.json under `--variants`)."""
     if layout is None:
         layout = read_layout()
     directory = _new_directory(results_dir, cfg.series)
@@ -629,6 +645,8 @@ def run_series(
     writer = ResultsWriter(directory / "runs.jsonl")
     series = _Series(cfg, factory, probe or Probe(), mem_floor, directory, scratch, writer, out, summary,
                      profile, layout)
+    if variants_filter is not None:
+        series.env_records["--variants"] = {"variants": ",".join(variants_filter)}
     out(f"series {cfg.series}: results in {directory}")
     try:
         expected = series.reference_pass()
@@ -692,9 +710,15 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--results-dir", type=Path, default=REPO / "bench" / "results")
     parser.add_argument("--ballista-profile", choices=PROFILES, default="release")
+    parser.add_argument(
+        "--variants", metavar="A,B,...",
+        help="run only these variants of the series (comma-separated; default: all of the YAML file)",
+    )
     args = parser.parse_args(argv)
     try:
         cfg = load(args.config)
+        if args.variants is not None:
+            cfg = narrow_variants(cfg, args.variants)
         root = args.data_root if args.data_root is not None else data_dir().parent
         root = root.expanduser().resolve()
         check_data(cfg, root)
@@ -710,6 +734,7 @@ def main(argv: list[str] | None = None) -> int:
         summary = run_series(
             cfg, data_root=root, results_dir=args.results_dir.expanduser().resolve(),
             profile=args.ballista_profile, layout=layout,
+            variants_filter=cfg.variants if args.variants is not None else None,
         )
     except SeriesError as e:
         print(f"series interrupted: {e}", file=sys.stderr)

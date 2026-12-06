@@ -30,6 +30,7 @@ VARIANT_STYLE = {
     "sail": ("#1baf7a", "^"),
     "sail_right": ("#0f7d8c", "<"),
     "sail_stream_py": ("#7a9a1f", ">"),
+    "sail_flight_py": ("#3f8f3f", "*"),
 }
 VARIANT_ORDER = list(VARIANT_STYLE)
 SURFACE, INK, INK_MUTED, GRID = "#fcfcfb", "#0b0b0b", "#52514e", "#e4e3df"

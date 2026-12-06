@@ -33,7 +33,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from bench import logscan
-from bench.config import SAIL_VARIANTS, VARIANT_DELIVERY, VARIANT_ENV, Scenario
+from bench.config import SAIL_TRANSPORT, SAIL_VARIANTS, VARIANT_DELIVERY, VARIANT_ENV, Scenario
 from bench.cpus import CpuLayout, control_cpus, cpus_for
 from bench.data.datasets import resolve
 from bench.procutil import EngineError, check_alive, free_port, wait_for_port
@@ -485,16 +485,19 @@ class SailEngine:
     `overlap_side`: the indexed side of overlap, chosen by the client (`smaller` - the input with
     fewer rows, `right` - always df2; SAIL_VARIANTS). `delivery`: None - result mode A (one row
     per task); "python" - every row of the result streamed to the runner, which counts it or
-    checksums it as it arrives (VARIANT_DELIVERY)."""
+    checksums it as it arrives (VARIANT_DELIVERY), through Spark Connect or over Arrow Flight
+    (`transport`, SAIL_TRANSPORT)."""
 
     supports_result_modes = True
 
     def __init__(self, parallelism: int, cpus, *, system, data_root: Path, log_dir: Path,
-                 overlap_side: str = "smaller", delivery: str | None = None):
+                 overlap_side: str = "smaller", delivery: str | None = None, transport: str | None = None):
         self.cpus, self.system = tuple(cpus), tuple(system)
         _require_cpus(parallelism, self.cpus)
         self.parallelism, self.data_root, self.log_dir = parallelism, data_root, log_dir
-        self.overlap_side, self.delivery = overlap_side, delivery
+        self.overlap_side, self.delivery, self.transport = overlap_side, delivery, transport
+        if (delivery is None) != (transport is None):
+            raise ValueError(f"a Sail delivery needs its transport: delivery={delivery!r}, transport={transport!r}")
         self.proc: subprocess.Popen | None = None
         self.port: int | None = None
 
@@ -564,7 +567,7 @@ class SailEngine:
                 raise ValueError(
                     f"delivery {self.delivery}: mode stream takes the count or checksum of result mode A, not {result_mode!r}"
                 )
-            args.append("--stream")
+            args.append("--flight" if self.transport == "flight" else "--stream")
         receiver = PYTHON_RECEIVER_ENV if self.delivery == "python" else {}
         return _python("bench.runners.sail_runner", self.system, args, receiver)
 
@@ -609,5 +612,6 @@ def make_engine(variant: str, parallelism: int, *, layout: CpuLayout, data_root:
         return SailEngine(
             parallelism, cpus_for(layout, parallelism), system=layout.system, data_root=data_root,
             log_dir=log_dir, overlap_side=SAIL_VARIANTS[variant], delivery=VARIANT_DELIVERY.get(variant),
+            transport=SAIL_TRANSPORT.get(variant),
         )
     raise ValueError(f"unknown variant {variant!r}")

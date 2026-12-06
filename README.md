@@ -267,7 +267,7 @@ mode A, with two endpoints of the measurement (`VARIANT_ENDPOINT` in `bench/conf
 | Endpoint | Variants | Where the clock stops | What the client has after the run |
 |---|---|---|---|
 | compute | `ballista`, `sail`, `sail_right` | every task has computed its part of the result and returned one row `{rows, checksum}` | the row count (and in the warm-up the checksum) of the result; no row of the result left the engine |
-| deliver to Python | `ballista_flight_py`, `sail_stream_py` | the last row of the result has reached the Python client process | the row count (checksum in the warm-up); every row passed through the client and was released |
+| deliver to Python | `ballista_flight_py`, `sail_flight_py`, `sail_stream_py` | the last row of the result has reached the Python client process | the row count (checksum in the warm-up); every row passed through the client and was released |
 | deliver to Rust | `ballista_flight_rs` | the last row has reached bench_client's Rust receiver | as above, in Rust |
 | both, in-process | `polars_bio` | the last result batch has passed through the runner's Python process | as above: polars-bio computes in the client's own process, so its batches reach Python without a copy |
 
@@ -292,12 +292,16 @@ arguments of the client runner (`bench/runners/sail_runner.py`), not in an envir
 | `sail` | the input with fewer rows (`--overlap-side smaller`) | result mode A: one row `{rows, checksum}` per task | `ballista` |
 | `sail_right` | df2 (`--overlap-side right`), as polars-bio; overlap only | as `sail` | `ballista_right` |
 | `sail_stream_py` | as `sail` | every row streamed to the runner over Spark Connect (`--stream`): counted, in the warm-up checksummed, table by table | `ballista_flight_py` |
+| `sail_flight_py` | as `sail` | every row sent by the tasks over Arrow Flight to the runner's receiver (`--flight`; the transport of genomics-interval-kernels and the receiver of `ballista_flight_py`): counted, in the warm-up checksummed, batch by batch; Sail gets one summary row per task | `ballista_flight_py` |
 
-The series has `polars_bio`, `ballista`, `sail`, `sail_right`, `ballista_flight_py` and
-`sail_stream_py`: `ballista` against `sail` compares two engines computing with the same kernels;
-`ballista_flight_py` against `sail_stream_py` compares "compute and deliver every row to Python".
-About 4300 runs, 7-9 hours. Before it, `bench/conf/engines_compare_smoke.yaml` (every variant,
-three scenarios, P = 1 and 4, about 10 minutes) checks that every run is valid. Both follow the
+The series has `polars_bio`, `ballista`, `sail`, `sail_right`, `ballista_flight_py`,
+`ballista_flight_rs`, `sail_stream_py` and `sail_flight_py`: `ballista` against `sail` compares
+two engines computing with the same kernels; `ballista_flight_py` against `sail_flight_py`
+compares "compute and deliver every row to Python" with the same transport, and `sail_stream_py`
+shows Sail's own delivery (Spark Connect). About 6000 runs, 10-12 hours; `--variants a,b,...`
+runs a part of a series (recorded in its `env.json`). Before it,
+`bench/conf/engines_compare_smoke.yaml` (every variant, three scenarios, P = 1 and 4, about 10
+minutes) checks that every run is valid. Both follow the
 [Run protocol](#run-protocol), with release builds of both engines:
 
 ```bash
@@ -313,8 +317,9 @@ module of sail-genomics; neither polars-bio nor polars is loaded in it. The runn
 native module before the clock as well. In result mode A a Sail run reports `extra.tasks` (the
 rows of the tasks; merge returns one row, from its final task); a `sail_stream_py` run reports
 `phases.last_batch_s`, `extra.tables` and `extra.median_table_rows`; every Sail run reports
-`extra.kernels_source`. `sail_stream_py` runs its receiver with the allocator settings of
-`ballista_flight_py` (`PYTHON_RECEIVER_ENV`).
+`extra.kernels_source`. A `sail_flight_py` run reports `extra.transport = "flight"`,
+`extra.streams` and `extra.tasks`. `sail_stream_py` and `sail_flight_py` run their receiver with
+the allocator settings of `ballista_flight_py` (`PYTHON_RECEIVER_ENV`).
 
 **Parts of the input in Sail.** Ballista splits the probe input into P equal row ranges; Sail
 splits it into groups of whole files by bytes. On databio-8p (8 equal files per dataset) Sail
@@ -350,6 +355,9 @@ differ in (sail-genomics TECHNICAL.md, "Differences from ballista-genomics"):
   (7-8, 8-7, about 10 GB) therefore do not fit in the server's memory and are skipped for
   `sail_stream_py` (probe of 2026-12-03: the server grew by 180-800 MB/s at P = 1-8, also with
   a plain map function without the native module).
+  `sail_flight_py` bypasses that path: its tasks send their batches over Arrow Flight with the
+  transport `ballista_flight_py` uses (genomics-interval-kernels, `flight_stream`), with flow
+  control, so it runs every scenario, overlap 7-8 and 8-7 included.
 
 ## Run protocol
 

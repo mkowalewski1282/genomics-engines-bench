@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from bench.config import (
-    DEFAULT_PARALLELISM, SAIL_VARIANTS, VARIANT_DELIVERY, VARIANT_ENDPOINT, VARIANT_ENV, VARIANTS, Block, ConfigError, Scenario, blocks,
+    DEFAULT_PARALLELISM, SAIL_TRANSPORT, SAIL_VARIANTS, VARIANT_DELIVERY, VARIANT_ENDPOINT, VARIANT_ENV, VARIANTS, Block, ConfigError, Scenario, blocks,
     check_data, load, parse, round_order,
 )
 from bench.data.datasets import DATASETS
@@ -144,7 +144,7 @@ def test_blocks_are_variants_times_parallelism():
     cfg = parse(raw(variants=["sail", "polars_bio", "ballista"], parallelism=_DELETE))
     assert VARIANTS == (
         "polars_bio", "ballista", "ballista_local", "ballista_right", "ballista_flight_py",
-        "ballista_flight_rs", "sail", "sail_right", "sail_stream_py",
+        "ballista_flight_rs", "sail", "sail_right", "sail_stream_py", "sail_flight_py",
     )
     assert blocks(cfg) == [Block(v, p) for v in ("polars_bio", "ballista", "sail") for p in (1, 2, 4, 8)]
     assert len(blocks(cfg)) == 12
@@ -325,7 +325,10 @@ def test_flight_variants_share_the_ballista_environment():
     input) and differ only in how the result reaches the client."""
     assert {"ballista_flight_py", "ballista_flight_rs"} <= set(VARIANTS)
     assert VARIANT_ENV["ballista_flight_py"] == VARIANT_ENV["ballista_flight_rs"] == VARIANT_ENV["ballista"]
-    assert VARIANT_DELIVERY == {"ballista_flight_py": "python", "ballista_flight_rs": "rust", "sail_stream_py": "python"}
+    assert VARIANT_DELIVERY == {
+        "ballista_flight_py": "python", "ballista_flight_rs": "rust", "sail_stream_py": "python",
+        "sail_flight_py": "python",
+    }
 
 
 @pytest.mark.parametrize("variant", ["ballista_flight_py", "ballista_flight_rs"])
@@ -377,7 +380,9 @@ def test_sail_stream_py_uses_stream_delivery():
 def test_sail_variants_choose_the_indexed_side_in_the_client():
     """sail_right indexes df2 in overlap; the side is the client's argument, not a Ballista
     environment variable."""
-    assert SAIL_VARIANTS == {"sail": "smaller", "sail_right": "right", "sail_stream_py": "smaller"}
+    assert SAIL_VARIANTS == {
+        "sail": "smaller", "sail_right": "right", "sail_stream_py": "smaller", "sail_flight_py": "smaller",
+    }
     assert not set(SAIL_VARIANTS) & set(VARIANT_ENV)
 
 
@@ -390,6 +395,7 @@ def test_engines_compare_config_loads():
     assert [s.id for s in cfg.scenarios] == [s.id for s in delivery.scenarios] and len(cfg.scenarios) == 31
     assert cfg.variants == (
         "polars_bio", "ballista", "sail", "sail_right", "ballista_flight_py", "ballista_flight_rs", "sail_stream_py",
+        "sail_flight_py",
     )
     # Both endpoints: computation and delivery to a Python and to a Rust client.
     assert {VARIANT_ENDPOINT[v] for v in cfg.variants} == {
@@ -423,6 +429,23 @@ def test_sail_stream_py_skips_the_results_sail_cannot_buffer():
             assert bool(reason) == (s.id in ("overlap/7-8", "overlap/8-7")), (s.id, p)
             if reason:
                 assert "backpressure" in reason
+
+
+def test_sail_flight_py_delivers_over_flight():
+    """sail_flight_py: sail's computation, every row delivered to the Python runner over Arrow
+    Flight (the kernels' transport, as ballista_flight_py) instead of Spark Connect."""
+    assert VARIANT_DELIVERY["sail_flight_py"] == VARIANT_DELIVERY["ballista_flight_py"] == "python"
+    assert VARIANT_ENDPOINT["sail_flight_py"] == "deliver to Python"
+    assert SAIL_VARIANTS["sail_flight_py"] == SAIL_VARIANTS["sail"] == "smaller"
+    assert SAIL_TRANSPORT == {"sail_stream_py": "spark_connect", "sail_flight_py": "flight"}
+
+
+def test_sail_flight_py_skips_nothing():
+    """With flow control every cell of sail_flight_py runs, overlap 7-8 and 8-7 included."""
+    cfg = load(REPO / "bench" / "conf" / "engines_compare.yaml")
+    for p in cfg.parallelism:
+        for s in cfg.scenarios:
+            assert not cfg.skip_reason(s, Block("sail_flight_py", p)), (s.id, p)
 
 
 def test_engines_compare_smoke_config_loads():

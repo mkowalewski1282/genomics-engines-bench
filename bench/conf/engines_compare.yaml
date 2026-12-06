@@ -23,10 +23,14 @@
 #   ballista_flight_py  as ballista, every row delivered to a Python process (Arrow Flight);
 #   ballista_flight_rs  as ballista, every row delivered to bench_client's Rust receiver (Arrow
 #                       Flight); Sail has no Rust client (its query holds a Python function);
-#   sail_stream_py      as sail, every row delivered to the Python runner (Spark Connect).
+#   sail_stream_py      as sail, every row delivered to the Python runner through Sail's driver
+#                       and Spark Connect (Sail's own path: ~2 M rows/s, no flow control);
+#   sail_flight_py      as sail, every row sent by the tasks over Arrow Flight straight to the
+#                       Python runner (the kernels' transport, as ballista_flight_py; flow control).
 # What it shows: compute - ballista vs sail, two engines computing with the same kernels, next to
-# polars-bio; deliver to Python - ballista_flight_py vs sail_stream_py vs polars-bio; deliver to
-# Rust - ballista_flight_rs; sail_right - the effect of the indexed side in Sail.
+# polars-bio; deliver to Python - ballista_flight_py vs sail_flight_py (the same transport) vs
+# polars-bio, and sail_stream_py as Sail's own delivery; deliver to Rust - ballista_flight_rs;
+# sail_right - the effect of the indexed side in Sail.
 # Kernels c50977d: subtract on the union of df2's intervals (README, after the endpoint table).
 # The engines differ around the kernels (README, "Engine differences"): among others the size
 # of the result tables delivered by sail_stream_py (coalesced to 65,536 rows) and the parts of
@@ -34,11 +38,11 @@
 # README, "Parts of the input in Sail").
 #
 # Runs (bench/orchestrator.py, run_block): a block = 2·10 control runs + (1 warm-up + 5 rounds)
-# × 31 scenarios = 206 runs; sail_right blocks 2·10 + 6·6 = 56; 28 blocks = 24·206 + 4·56 =
-# 5168 runs (fewer the cells skipped below - polars_bio overlap 7-8 at P = 8, sail_stream_py
+# × 31 scenarios = 206 runs; sail_right blocks 2·10 + 6·6 = 56; 32 blocks = 28·206 + 4·56 =
+# 5992 runs (fewer the cells skipped below - polars_bio overlap 7-8 at P = 8, sail_stream_py
 # overlap 7-8 and 8-7, sail_right overlap 7-8 at P = 8 - and the P = 8 blocks on a machine
-# without 8 CPUs outside the system core), plus the reference runs. result_delivery ran ~3300
-# runs in 5-6 hours: expect 9-11 hours.
+# without 8 CPUs outside the system core), plus the reference runs. The series of 2026-12-05
+# (7 variants) took 8.2 hours: expect 10-12 hours. A part of it: --variants (orchestrator).
 series: engines_compare
 scenarios:
   - {op: overlap, pair: "1-2"}
@@ -72,7 +76,7 @@ scenarios:
   - {op: merge, dataset: 3}
   - {op: merge, dataset: 7}
   - {op: merge, dataset: 8}
-variants: [polars_bio, ballista, sail, sail_right, ballista_flight_py, ballista_flight_rs, sail_stream_py]
+variants: [polars_bio, ballista, sail, sail_right, ballista_flight_py, ballista_flight_rs, sail_stream_py, sail_flight_py]
 parallelism: [1, 2, 4, 8]
 repeats: 5
 warmup: 1
