@@ -8,12 +8,15 @@
 # Then: bench/results/engines_compare_memory/<time>/runs.parquet - valid, invalid_reason,
 # pswpout_delta, base_rss and peak_rss per run.
 # sail_flight_py (result over Arrow Flight, flow control) runs every cell, overlap 7-8 and 8-7
-# included: its server should stay near sail's memory, not sail_stream_py's.
+# included: its server should stay near sail's memory, not sail_stream_py's. coverage 7-8: the
+# cell whose peak RSS grew by 14% at P = 4 with the module's runtime threads (A/B gate of
+# 2026-12-06), checked at P = 8 for every Sail variant.
 series: engines_compare_memory
 scenarios:
   - {op: overlap, pair: "7-8"}
   - {op: overlap, pair: "8-7"}
   - {op: nearest, pair: "8-7"}
+  - {op: coverage, pair: "7-8"}
   - {op: subtract, pair: "5-1"}
   - {op: subtract, pair: "8-7"}
   - {op: merge, dataset: 5}
@@ -29,6 +32,7 @@ skip:
   - {variant: sail_right, op: nearest, reason: "sail_right differs from sail only for overlap"}
   - {variant: sail_right, op: subtract, reason: "sail_right differs from sail only for overlap"}
   - {variant: sail_right, op: merge, reason: "sail_right differs from sail only for overlap"}
+  - {variant: sail_right, op: coverage, reason: "sail_right differs from sail only for overlap"}
   - {variant: sail_stream_py, scenario: overlap/7-8,
      reason: "Sail buffers the output of map functions without backpressure from the Spark Connect client: the server holds the rows not yet delivered (307 M rows, ~10 GB; delivery ~2.5 M rows/s); memory guard at P = 8 on 5 GB, the same growth at P = 1 (memory trial)"}
   - {variant: sail_stream_py, scenario: overlap/8-7,
