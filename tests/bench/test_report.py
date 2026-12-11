@@ -155,3 +155,11 @@ def test_summary_markdown_shows_peak_memory():
     text = _markdown(s)
     assert "| peak RSS sum [MiB] | peak PSS sum [MiB] |" in text
     assert "| 300 | - |" in text
+
+
+def test_series_without_the_shmem_column_loads_with_it_empty(tmp_path):
+    """Series of 2026-12-11 had PSS without its shared-memory part."""
+    frame([row(peak_pss_sum=5)]).drop("peak_pss_shmem_sum").write_parquet(tmp_path / "runs.parquet")
+    df = report.load_runs(tmp_path)
+    assert df.schema == pl.Schema(SCHEMA)
+    assert df["peak_pss_sum"].to_list() == [5] and df["peak_pss_shmem_sum"].to_list() == [None]

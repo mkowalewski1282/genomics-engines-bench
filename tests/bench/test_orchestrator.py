@@ -132,7 +132,7 @@ def probe(**overrides) -> orch.Probe:
         rss=lambda pid: 1000,
         reset_peak_rss=lambda pid: None,
         dir_size=lambda path: 0,
-        pss=lambda pid: {"pss": 500, "pss_anon": 300, "pss_file": 200},
+        pss=lambda pid: {"pss": 500, "pss_anon": 300, "pss_file": 150, "pss_shmem": 50},
         group_pids=lambda pgrp: [pgrp],
         swap_used=lambda: 0,
     )
@@ -1219,7 +1219,7 @@ def _pss_values(table):
         i = calls.get(pid, 0)
         calls[pid] = i + 1
         pss_value = values[min(i, len(values) - 1)]
-        return {"pss": pss_value, "pss_anon": pss_value * 3 // 4, "pss_file": pss_value // 4}
+        return {"pss": pss_value, "pss_anon": pss_value * 3 // 4, "pss_file": pss_value // 4, "pss_shmem": 0}
 
     return pss
 
@@ -1239,7 +1239,7 @@ def test_pss_of_the_engine_and_the_runner_is_sampled_during_a_run(tmp_path, monk
             value = {4242: 400, 4243: 800}[pid]
         else:
             value = 40
-        return {"pss": value, "pss_anon": value // 2, "pss_file": value // 4}
+        return {"pss": value, "pss_anon": value // 2, "pss_file": value // 8, "pss_shmem": value // 8}
 
     def customize(engine):
         if engine.variant == "ballista":
@@ -1254,7 +1254,8 @@ def test_pss_of_the_engine_and_the_runner_is_sampled_during_a_run(tmp_path, monk
     assert set(b["peak_pss"]) == {json.dumps({"executor_1": 400, "executor_2": 800, "runner": 40})}
     assert set(b["peak_pss_sum"]) == {1240}
     assert set(b["peak_pss_anon_sum"]) == {620}
-    assert set(b["peak_pss_file_sum"]) == {310}
+    assert set(b["peak_pss_file_sum"]) == {155}
+    assert set(b["peak_pss_shmem_sum"]) == {155}
     assert set(b["base_pss"]) == {json.dumps({"executor_1": 400, "executor_2": 800})}
     assert (b["pss_samples"] >= 2).all()
     assert runner_pids and all(pid != os.getpid() for pid in runner_pids)
@@ -1268,7 +1269,7 @@ def test_peak_pss_sum_is_the_largest_sum_of_one_sample(tmp_path, monkeypatch):
     pss_fn = _pss_values(table)
 
     def probe_pss(pid):
-        return pss_fn(pid) if pid in table else {"pss": 0, "pss_anon": 0, "pss_file": 0}
+        return pss_fn(pid) if pid in table else {"pss": 0, "pss_anon": 0, "pss_file": 0, "pss_shmem": 0}
 
     def customize(engine):
         if engine.variant == "ballista":
@@ -1290,7 +1291,7 @@ def test_pss_of_a_vanished_process_is_left_out(tmp_path, monkeypatch):
     def pss(pid):
         if pid == 4243:
             raise FileNotFoundError(f"/proc/{pid}/smaps_rollup")
-        return {"pss": 100, "pss_anon": 60, "pss_file": 40}
+        return {"pss": 100, "pss_anon": 60, "pss_file": 40, "pss_shmem": 0}
 
     def customize(engine):
         if engine.variant == "ballista":

@@ -165,6 +165,24 @@ def check_swap(used: int) -> None:
         )
 
 
+def check_index_leftovers() -> None:
+    """Ballista's index directories left on the tmpfs by a series that was killed without
+    cleanup (SIGKILL): a tmpfs is memory, so they would take it from every run of the series."""
+    from bench import engines
+
+    if not engines.INDEX_TMPFS.is_dir():
+        return
+    left = sorted(d for d in engines.INDEX_TMPFS.iterdir()
+                  if d.is_dir() and d.name.startswith(engines.INDEX_DIR_PREFIX))
+    if left:
+        size = sum(metrics.dir_size(d) for d in left)
+        raise ConfigError(
+            f"Ballista index directories left on {engines.INDEX_TMPFS} take {size // 2**20} MiB of "
+            f"memory: {', '.join(d.name for d in left)} - a killed series left them; remove them "
+            f"(rm -r {engines.INDEX_TMPFS}/{engines.INDEX_DIR_PREFIX}*) when no series runs"
+        )
+
+
 def run(cfg: SeriesConfig, profile: str, layout: CpuLayout) -> list[int]:
     """All the checks; returns the P values the orchestrator will skip (a warning on stderr)."""
     skipped = check_cpus(cfg, layout)
@@ -172,6 +190,7 @@ def run(cfg: SeriesConfig, profile: str, layout: CpuLayout) -> list[int]:
     check_tools(cfg.variants)
     ballista = None
     if uses_ballista(cfg.variants):
+        check_index_leftovers()
         require_ballista_binaries(profile)
         require_ballista_variant(profile)
         ballista = ballista_build_info(profile)

@@ -73,7 +73,7 @@ SWAP_RESET_TIMEOUT_S = 600
 _METRIC_KEYS = (
     "valid", "invalid_reason", "rows", "checksum", "t_total_s", "wall_s", "phases", "extra",
     "peak_rss", "peak_rss_sum", "base_rss", "peak_pss", "peak_pss_sum", "peak_pss_anon_sum",
-    "peak_pss_file_sum", "base_pss", "pss_samples", "shuffle_bytes", "broadcast_bytes",
+    "peak_pss_file_sum", "peak_pss_shmem_sum", "base_pss", "pss_samples", "shuffle_bytes", "broadcast_bytes",
     "pswpout_delta", "pswpin_delta",
 )
 
@@ -155,14 +155,14 @@ class PssSampler:
     runner's process group (`runner`: the runner and what it started, e.g. bench_client under the
     Python flight runner), sampled during a run. A shared page counts once in the sum - a file
     that 8 executors map counts 1/8 in each - unlike the sum of peak RSS. Keeps the peak of every
-    process and the peaks of the sums of PSS, of its anonymous part and of its file part over the
-    samples; a process that is gone is left out of a sample."""
+    process and the peaks of the sums of PSS and of its anonymous, file and shared-memory parts
+    over the samples; a process that is gone is left out of a sample."""
 
     def __init__(self, probe: Probe, pids: dict[str, int]):
         self.probe, self.pids = probe, pids
         self.samples = 0
         self.peak: dict[str, int] = {}
-        self.peak_sum = self.peak_anon = self.peak_file = 0
+        self.peak_sum = self.peak_anon = self.peak_file = self.peak_shmem = 0
 
     def _read(self, pid: int) -> dict[str, int] | None:
         try:
@@ -182,13 +182,14 @@ class PssSampler:
             runner = []
         targets = [*self.pids.items(), *(("runner", pid) for pid in runner)]
         per_process: dict[str, int] = {}
-        total = anon = file = 0
+        total = anon = file = shmem = 0
         for name, pid in targets:
             v = self._read(pid)
             if v is None:
                 continue
             per_process[name] = per_process.get(name, 0) + v["pss"]
-            total, anon, file = total + v["pss"], anon + v["pss_anon"], file + v["pss_file"]
+            total, anon = total + v["pss"], anon + v["pss_anon"]
+            file, shmem = file + v["pss_file"], shmem + v["pss_shmem"]
         if not per_process:
             return
         self.samples += 1
@@ -197,16 +198,18 @@ class PssSampler:
         self.peak_sum = max(self.peak_sum, total)
         self.peak_anon = max(self.peak_anon, anon)
         self.peak_file = max(self.peak_file, file)
+        self.peak_shmem = max(self.peak_shmem, shmem)
 
     def measured(self) -> dict:
         if not self.samples:
             return {"peak_pss": None, "peak_pss_sum": None, "peak_pss_anon_sum": None,
-                    "peak_pss_file_sum": None, "pss_samples": 0}
+                    "peak_pss_file_sum": None, "peak_pss_shmem_sum": None, "pss_samples": 0}
         return {
             "peak_pss": json.dumps(self.peak),
             "peak_pss_sum": self.peak_sum,
             "peak_pss_anon_sum": self.peak_anon,
             "peak_pss_file_sum": self.peak_file,
+            "peak_pss_shmem_sum": self.peak_shmem,
             "pss_samples": self.samples,
         }
 

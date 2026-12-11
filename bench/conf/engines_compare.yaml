@@ -4,6 +4,7 @@
 #   uv run python -m bench.orchestrator bench/conf/engines_compare.yaml \
 #       --swap-reset "sudo -n /usr/local/sbin/reset-swap"
 # (--swap-reset: swap emptied before the preflight and before every block; README, Run protocol.)
+# Ballista's index files go to /dev/shm (bench/engines.py, INDEX_TMPFS; since 2026-12-11).
 # Report: uv run python -m bench.report bench/results/engines_compare/<time>
 # Before it: bench/conf/engines_compare_smoke.yaml (a short run of every variant).
 #

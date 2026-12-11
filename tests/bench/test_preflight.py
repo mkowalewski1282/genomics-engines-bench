@@ -172,3 +172,18 @@ def test_sail_build_is_checked_for_every_sail_variant(variant, tmp_path, monkeyp
 def test_sail_build_info_reads_the_installed_module():
     info = preflight.sail_build_info()
     assert set(info) == {"version", "release", "coitree_variant", "kernels_source"}
+
+
+def test_leftover_index_dirs_on_tmpfs_are_rejected(tmp_path, monkeypatch):
+    """Index directories a killed series left on the tmpfs hold memory until they are removed
+    (tmpfs is RAM): the series does not start, the error names them and their size."""
+    from bench import engines
+
+    monkeypatch.setattr(engines, "INDEX_TMPFS", tmp_path)
+    preflight.check_index_leftovers()  # nothing left: passes
+    left = tmp_path / f"{engines.INDEX_DIR_PREFIX}abc" / "index" / "q" / "nearest"
+    left.mkdir(parents=True)
+    (left / "index.arrow").write_bytes(b"x" * (3 << 20))
+    (tmp_path / "other_program").mkdir()
+    with pytest.raises(ConfigError, match=r"3 MiB of memory: bench_ballista_index_abc"):
+        preflight.check_index_leftovers()

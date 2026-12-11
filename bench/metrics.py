@@ -50,12 +50,14 @@ def pss(pid: int | str = "self", proc: Path = PROC) -> dict[str, int]:
     resident page divided by the number of processes that map it (a file mapped by 8 processes
     counts 1/8 in each), `pss_anon` - its anonymous part (heap; can only go to swap),
     `pss_file` - its file-backed part (mapped files and binaries; the kernel can drop it and
-    read it again). `pss` also holds shared memory (Pss_Shmem), in neither part."""
+    read it again), `pss_shmem` - its shared-memory part (files on a tmpfs, e.g. Ballista's
+    index file in /dev/shm: it can only go to swap). The three parts add up to `pss`."""
     path = proc / str(pid) / "smaps_rollup"
     return {
         "pss": _kib_field(path, "Pss"),
         "pss_anon": _kib_field(path, "Pss_Anon"),
         "pss_file": _kib_field(path, "Pss_File"),
+        "pss_shmem": _kib_field(path, "Pss_Shmem"),
     }
 
 

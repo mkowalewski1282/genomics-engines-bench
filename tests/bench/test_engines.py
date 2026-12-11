@@ -644,9 +644,13 @@ def test_variant_env_reaches_cluster_and_client(variant, variable, value, laptop
     assert plain.env[variable] != value and plain.env_record()[variable] == plain.env[variable]
 
 
-def test_index_dir_is_shared_and_removed_on_stop(laptop, tmp_path, monkeypatch):
-    """BIO_INDEX_DIR: one directory for the scheduler, the executors and the client, inside
-    the block's temporary directory, removed with it when the engine stops."""
+def test_index_dir_is_shared_on_tmpfs_and_removed_on_stop(laptop, tmp_path, monkeypatch):
+    """BIO_INDEX_DIR: one directory for the scheduler, the executors and the client, on the
+    tmpfs (INDEX_TMPFS, /dev/shm): an index file there never goes to disk. Removed when the
+    engine stops."""
+    shm = tmp_path / "shm"
+    shm.mkdir()
+    monkeypatch.setattr(engines, "INDEX_TMPFS", shm)
     spawned = _fake_cluster(monkeypatch)
     ballista = engine("ballista", 2, laptop, tmp_path)
     ballista.start()
@@ -655,12 +659,28 @@ def test_index_dir_is_shared_and_removed_on_stop(laptop, tmp_path, monkeypatch):
         assert len(dirs) == 1
         index_dir = Path(dirs.pop())
         assert ballista.command(Scenario("merge", "1")).env["BIO_INDEX_DIR"] == str(index_dir)
-        assert index_dir.parent == ballista.shuffle_dirs()[0].parent
+        assert index_dir.parent.parent == shm
+        assert index_dir.parent.name.startswith(engines.INDEX_DIR_PREFIX)
         index_dir.mkdir()
         (index_dir / "index.arrow").write_bytes(b"x")
     finally:
         ballista.stop()
-    assert not index_dir.exists()
+    assert not index_dir.exists() and list(shm.iterdir()) == []
+
+
+def test_index_dir_without_tmpfs_is_in_the_block_directory(laptop, tmp_path, monkeypatch):
+    """A system without /dev/shm (macOS): the index directory lies in the block's temporary
+    directory, next to the executors' work directories."""
+    monkeypatch.setattr(engines, "INDEX_TMPFS", tmp_path / "no-shm")
+    spawned = _fake_cluster(monkeypatch)
+    ballista = engine("ballista", 2, laptop, tmp_path)
+    ballista.start()
+    try:
+        index_dir = Path({p.env["BIO_INDEX_DIR"] for p in spawned}.pop())
+        assert index_dir.parent == ballista.shuffle_dirs()[0].parent
+    finally:
+        ballista.stop()
+    assert not index_dir.parent.exists()
 
 
 @pytest.mark.parametrize("variant", ["polars_bio", "ballista"])

@@ -33,9 +33,10 @@ VARIANT_STYLE = {
     "sail_flight_py": ("#3f8f3f", "*"),
 }
 VARIANT_ORDER = list(VARIANT_STYLE)
-#: Columns of the sampled PSS (orchestrator.PssSampler), added on 2026-12-11: older series have
-#: none of them and load with them null.
-PSS_COLUMNS = ["peak_pss", "peak_pss_sum", "peak_pss_anon_sum", "peak_pss_file_sum", "base_pss", "pss_samples"]
+#: Columns of the sampled PSS (orchestrator.PssSampler), added on 2026-12-11 (the shared-memory
+#: part a little later): a series without some of them loads with them null.
+PSS_COLUMNS = ["peak_pss", "peak_pss_sum", "peak_pss_anon_sum", "peak_pss_file_sum", "peak_pss_shmem_sum",
+               "base_pss", "pss_samples"]
 SURFACE, INK, INK_MUTED, GRID = "#fcfcfb", "#0b0b0b", "#52514e", "#e4e3df"
 
 
@@ -55,8 +56,11 @@ def load_runs(series_dir: Path) -> pl.DataFrame:
                 )
         to_parquet(jsonl, parquet)
     df = pl.read_parquet(parquet)
-    if not set(PSS_COLUMNS) & set(df.columns):
-        df = df.with_columns(pl.lit(None, dtype=SCHEMA[c]).alias(c) for c in PSS_COLUMNS).select(list(SCHEMA))
+    missing = [c for c in PSS_COLUMNS if c not in df.columns]
+    if missing:
+        df = df.with_columns(pl.lit(None, dtype=SCHEMA[c]).alias(c) for c in missing)
+        if set(df.columns) == set(SCHEMA):
+            df = df.select(list(SCHEMA))
     if df.schema != pl.Schema(SCHEMA):
         raise ValueError(f"{parquet}: does not match the current results schema (old series?)")
     return df

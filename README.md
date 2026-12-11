@@ -385,6 +385,15 @@ A series is a list of blocks, one per (engine, P). Each block follows the same p
   the block is invalid (default tolerance 10%) and is repeated once; if the second attempt drifts
   too, it stays invalid. Fewer than half valid control runs at either end also invalidates the
   block.
+- **Index directory of Ballista.** In index mode `shared` one executor writes the index to a file
+  that the others map (`BIO_INDEX_DIR`). The benchmark puts that directory on the tmpfs
+  `/dev/shm` (in the block's temporary directory on a system without it), so the file stays in
+  memory and never goes to disk. On ext4 the index file of nearest 7-8 (797 MB) was larger than
+  the dirty pages the kernel lets wait for writeback, so its writing was throttled to the speed of
+  the disk: 3-13 s of a query of 5-15 s on the validation laptop, for a file removed right after
+  the query. Sail and polars-bio keep their index in the memory of their one process. The
+  preflight refuses to start while index directories of a killed series are left on `/dev/shm`
+  (they hold memory).
 - **Settle time.** Every run is preceded by a pause (`settle_s`: 3 s in the shipped configurations,
   0 when a configuration leaves it out). It lets WSL2 return memory to the host. With it, the
   control-run noise was 1.8% (the control task measured 20 times in a row, 2026-10-10, validation
@@ -509,22 +518,23 @@ the scheduler and the executors; Sail: the server) and for the runner.
   7.4 GiB on a machine with 4.8 GiB of memory without swapping. The sum is an upper bound; the
   peaks of the processes may also fall at different moments.
 - **Peak PSS** (`peak_pss` per process, `peak_pss_sum`, `peak_pss_anon_sum`, `peak_pss_file_sum`,
-  `base_pss`, `pss_samples`): the proportional set size from `/proc/<pid>/smaps_rollup`. A page
+  `peak_pss_shmem_sum`, `base_pss`, `pss_samples`): the proportional set size from `/proc/<pid>/smaps_rollup`. A page
   shared by k processes counts 1/k in each, so the sum over processes counts the index file and
   the binary once: it is what the processes together take of the machine's memory. The
   orchestrator samples it as the runner starts and then every 0.5 s (`PSS_INTERVAL_S` in `bench/orchestrator.py`);
   `peak_pss_sum` is the largest sum within one sample. `peak_pss_anon_sum` is the anonymous part
   (heap, buffers): it can leave memory only to swap. `peak_pss_file_sum` is the file-backed part
-  (the mapped index file, the binaries): the kernel can drop it under pressure and read it back
-  from disk. The PSS of the runner is that of its whole process group (`runner`: e.g. the Python
+  (the binaries, mapped input files): the kernel can drop it under pressure and read it back
+  from disk. `peak_pss_shmem_sum` is the shared-memory part: Ballista's index file mapped from
+  `/dev/shm`; like the anonymous part, it can leave memory only to swap. The PSS of the runner is that of its whole process group (`runner`: e.g. the Python
   flight runner and the `bench_client` it starts).
 - **Limits.** PSS is sampled: a peak shorter than the interval can be missed, and a run shorter
   than the interval has one sample, taken as it starts, so compare PSS for runs of a second or
   more and use peak RSS as the exact bound. Reading `smaps_rollup` walks the page tables of a
   process (about 10 ms per GiB resident) on the system core, where the client also runs. Neither
-  measure includes the page cache: input files read and a file being written (the index file before
-  the executors map it) use the machine's memory (`MemTotal - MemAvailable`) without belonging to a
-  process.
+  measure includes memory that no process maps: the page cache of the input files read and the
+  part of an index file in `/dev/shm` not mapped yet use the machine's memory (`MemTotal -
+  MemAvailable`) without belonging to a process.
 
 ## Known limitations
 

@@ -48,6 +48,7 @@ SCHEMA = {
     "peak_pss_sum": pl.Int64,  # the largest sum of PSS over the processes in one sample
     "peak_pss_anon_sum": pl.Int64,  # the same for the anonymous part (heap; can only go to swap)
     "peak_pss_file_sum": pl.Int64,  # the same for the file-backed part (mapped files; reclaimable)
+    "peak_pss_shmem_sum": pl.Int64,  # the same for the shared-memory part (tmpfs: Ballista's index file)
     "base_pss": pl.Utf8,  # JSON: engine process -> PSS before the run
     "pss_samples": pl.Int64,  # samples taken (one at the start, then every PSS_INTERVAL_S)
     "shuffle_bytes": pl.Int64,

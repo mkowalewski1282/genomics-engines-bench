@@ -149,9 +149,9 @@ def test_real_swap_usage_is_readable():
 
 
 def test_pss_reads_smaps_rollup_in_bytes(fake_proc):
-    """PSS and its anonymous and file parts (shmem is in pss, not in either part)."""
+    """PSS and its anonymous, file and shared-memory (tmpfs, e.g. an index file in /dev/shm) parts."""
     assert metrics.pss(4242, fake_proc) == {
-        "pss": 180000 * 1024, "pss_anon": 90000 * 1024, "pss_file": 88000 * 1024,
+        "pss": 180000 * 1024, "pss_anon": 90000 * 1024, "pss_file": 88000 * 1024, "pss_shmem": 2000 * 1024,
     }
 
 
@@ -163,7 +163,7 @@ def test_pss_of_a_missing_process_raises(fake_proc):
 def test_real_pss_is_at_most_rss():
     measured = metrics.pss()
     assert 0 < measured["pss"] <= metrics.rss()
-    assert measured["pss_anon"] + measured["pss_file"] <= measured["pss"]
+    assert measured["pss_anon"] + measured["pss_file"] + measured["pss_shmem"] <= measured["pss"]
 
 
 def test_group_pids_finds_the_members_of_a_process_group(tmp_path):
