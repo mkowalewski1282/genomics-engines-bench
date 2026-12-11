@@ -425,9 +425,9 @@ def blocks(cfg: SeriesConfig) -> list[Block]:
 
 
 def round_order(cfg: SeriesConfig, block: Block, label: str) -> list[Scenario]:
-    """Order of scenarios in a round: random but reproducible from the series seed — the same for
-    the same block and round, independent of the rest of the series (a repeated block gets the
-    same order)."""
+    """Order of the scenarios of a block (`label` "scenarios"; earlier series: of a round): random
+    but reproducible from the series seed — the same for the same block and label, independent of
+    the rest of the series (a repeated block gets the same order)."""
     rng = random.Random(f"{cfg.seed}/{block.variant}/{block.parallelism}/{label}")
     return rng.sample(list(cfg.scenarios), len(cfg.scenarios))
 

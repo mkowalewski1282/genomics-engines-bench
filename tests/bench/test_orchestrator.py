@@ -57,6 +57,7 @@ class FakeEngine:
         self.explain_args: list[str] | None = None
         self.dead_once: Path | None = None
         self.graces: list = []
+        self.stop_graces: list = []
 
     def env_record(self):
         return {"ENGINE": f"{self.variant}-{self.n}"}
@@ -64,8 +65,9 @@ class FakeEngine:
     def start(self):
         self.log.append(("start", self.variant, self.n))
 
-    def stop(self):
+    def stop(self, grace_s=None):
         self.log.append(("stop", self.variant, self.n))
+        self.stop_graces.append(grace_s)
 
     def restart(self, grace_s=None):
         self.log.append(("restart", self.variant, self.n))
@@ -130,6 +132,9 @@ def probe(**overrides) -> orch.Probe:
         rss=lambda pid: 1000,
         reset_peak_rss=lambda pid: None,
         dir_size=lambda path: 0,
+        pss=lambda pid: {"pss": 500, "pss_anon": 300, "pss_file": 200},
+        group_pids=lambda pgrp: [pgrp],
+        swap_used=lambda: 0,
     )
     functions.update(overrides)
     return orch.Probe(**functions)
@@ -206,6 +211,8 @@ def test_series_runs_reference_then_blocks_with_control_warmup_and_rounds(tmp_pa
     assert factory.log == [
         ("start", "polars_bio_ref", 1), ("stop", "polars_bio_ref", 1),
         ("start", "polars_bio", 1), ("stop", "polars_bio", 1),
+        ("start", "polars_bio", 1), ("stop", "polars_bio", 1),
+        ("start", "ballista", 1), ("stop", "ballista", 1),
         ("start", "ballista", 1), ("stop", "ballista", 1),
     ]
     assert not (summary.directory / "tmp").exists()
@@ -252,7 +259,8 @@ def test_timeout_kills_runner_and_skips_scenario_for_rest_of_block(tmp_path):
     merge = block(rows(summary), "ballista").filter(pl.col("op") == "merge").sort("rep")
     assert merge["invalid_reason"].to_list() == ["timeout", "skipped: timeout", "skipped: timeout"]
     assert merge["wall_s"][0] < 10 and merge["wall_s"][1:].is_null().all()
-    assert ("restart", "ballista", 1) in factory.log
+    # The killed scenario's engine is stopped hard; the next scenario starts a fresh one.
+    assert not any(e[0] == "restart" for e in factory.log)
 
 
 def test_memory_watchdog_kills_runner(tmp_path):
@@ -341,7 +349,7 @@ def test_control_runs_happen_while_the_block_engine_is_stopped(tmp_path):
     }
     events = [labels[e] for e in factory.log if e in labels]
     collapsed = [e for i, e in enumerate(events) if i == 0 or e != events[i - 1]]
-    assert collapsed == ["control", "start", "run", "stop", "control"]
+    assert collapsed == ["control", "start", "run", "stop", "start", "run", "stop", "control"]
 
 
 def test_control_drift_repeats_block_once(tmp_path):
@@ -533,7 +541,8 @@ def test_dead_server_process_invalidates_run_and_restarts_engine(tmp_path):
     died = "process executor_1 exited during the run"
     assert reasons.count(died) == 2  # first run of every scenario
     assert all(r in (died, f"skipped: {died}") for r in reasons)
-    assert factory.log.count(("restart", "ballista", 1)) == 2
+    assert not any(e[0] == "restart" for e in factory.log)
+    assert factory.log.count(("start", "ballista", 1)) == factory.log.count(("stop", "ballista", 1)) == 2
 
 
 def _fixture_data(root: Path) -> Path:
@@ -615,9 +624,9 @@ def test_failed_explain_is_reported_as_series_failure(tmp_path):
         engine.explain_args = ["--exit", "1"]
 
     summary = run(tmp_path, cfg=config(explain=True), factory=make_factory(customize=customize))
-    assert summary.failures == [
-        "ballista P=1: EXPLAIN ANALYZE overlap/1-2: engine crashed: test error",
+    assert sorted(summary.failures) == [
         "ballista P=1: EXPLAIN ANALYZE merge/1: engine crashed: test error",
+        "ballista P=1: EXPLAIN ANALYZE overlap/1-2: engine crashed: test error",
     ]
     assert not summary.ok
 
@@ -638,9 +647,9 @@ def test_engine_death_during_explain_stops_runner_at_once(tmp_path):
                   factory=make_factory(customize=customize))
     assert time.monotonic() - t0 < 60
     died = "process executor_1 exited during the run"
-    assert summary.failures == [
-        f"ballista P=1: EXPLAIN ANALYZE overlap/1-2: {died}",
+    assert sorted(summary.failures) == [
         f"ballista P=1: EXPLAIN ANALYZE merge/1: {died}",
+        f"ballista P=1: EXPLAIN ANALYZE overlap/1-2: {died}",
     ]
     assert rows(summary).height == 2 + 2 * (2 + 2 + 4)
     assert block(rows(summary), "ballista")["valid"].all()
@@ -660,9 +669,9 @@ def test_explain_pass_skips_scenarios_skipped_in_measured_runs(tmp_path):
     assert summary.failures == []
 
 
-def test_killed_explain_run_restarts_the_engine(tmp_path):
-    """A killed EXPLAIN ANALYZE run (here: executor death) ends with an engine restart using a
-    hard stop, so that the next scenario does not compete with an orphaned task."""
+def test_killed_explain_run_stops_the_engine_hard(tmp_path):
+    """A killed EXPLAIN ANALYZE run (here: executor death) ends its scenario with a hard stop of
+    the engine, so that no orphaned task outlives it; the next scenario starts a fresh engine."""
     marker = tmp_path / "executor_died"
     engines_by_variant = {}
 
@@ -673,7 +682,8 @@ def test_killed_explain_run_restarts_the_engine(tmp_path):
             engine.dead_once = marker
 
     run(tmp_path, cfg=config(explain=True, timeout_s=120), factory=make_factory(customize=customize))
-    assert engines_by_variant["ballista"].graces == [orch.HARD_STOP_GRACE_S] * 2
+    assert engines_by_variant["ballista"].stop_graces == [orch.HARD_STOP_GRACE_S] * 2
+    assert engines_by_variant["ballista"].graces == []
 
 
 def test_no_explain_pass_by_default(tmp_path):
@@ -734,7 +744,8 @@ def test_engine_versions_without_a_ballista_checkout(tmp_path, monkeypatch):
 
 def test_engine_death_during_run_kills_runner_at_once(tmp_path):
     """Engine process death during a run: the runner is aborted at once (not after the timeout),
-    the scenario is skipped until the end of the block, and the engine is hard-stopped and restarted."""
+    the scenario is skipped until the end of the block, and its engine is hard-stopped (the next
+    scenario starts a fresh one)."""
     marker = tmp_path / "executor_died"
     engines_by_variant = {}
 
@@ -753,7 +764,8 @@ def test_engine_death_during_run_kills_runner_at_once(tmp_path):
     died = "process executor_1 exited during the run"
     assert overlap["invalid_reason"].to_list() == [died, f"skipped: {died}", f"skipped: {died}"]
     assert overlap["wall_s"][0] < 30
-    assert engines_by_variant["ballista"].graces == [orch.HARD_STOP_GRACE_S]
+    assert engines_by_variant["ballista"].graces == []
+    assert sorted(engines_by_variant["ballista"].stop_graces, key=str) == [orch.HARD_STOP_GRACE_S, None]
     assert block(rows(summary), "ballista").filter(pl.col("op") == "merge")["valid"].all()
 
 
@@ -1050,3 +1062,251 @@ def test_series_records_the_variants_filter(tmp_path):
     env = json.loads((summary.directory / "env.json").read_text())
     assert env["--variants"] == {"variants": "polars_bio"}
     assert "ballista P=1" not in env
+
+
+# --- An engine per scenario --------------------------------------------------------------------
+
+
+def test_every_scenario_runs_on_a_fresh_engine_with_its_runs_together(tmp_path):
+    """In a block every scenario gets its own engine: start, warm-up, the rounds of that
+    scenario one after another, stop - so the memory an engine keeps after a query never
+    reaches another scenario. The order of the scenarios comes from the seed."""
+    events: list[tuple] = []
+
+    def customize(engine):
+        original = engine.command
+
+        def command(scenario, result_mode="full"):
+            events.append(("run", engine.variant, scenario.id))
+            return original(scenario, result_mode)
+
+        engine.command = command
+        engine.log = _Journal(engine.log, events)
+
+    cfg = config(variants=["ballista"], repeats=3,
+                 scenarios=[{"op": "overlap", "pair": "1-2"}, {"op": "merge", "dataset": 1},
+                            {"op": "nearest", "pair": "1-2"}])
+    df = rows(run(tmp_path, cfg=cfg, factory=make_factory(customize=customize)))
+    measured = block(df, "ballista")
+    order = list(dict.fromkeys(measured["scenario_id"]))
+    assert sorted(order) == ["merge/1", "nearest/1-2", "overlap/1-2"]
+    assert order == [s.id for s in orch.round_order(cfg, orch.Block("ballista", 1), "scenarios")]
+    for scenario_id in order:
+        runs = measured.filter(pl.col("scenario_id") == scenario_id)
+        assert runs["rep"].to_list() == [0, 1, 2, 3]
+    ballista = [e for e in events if e[1] == "ballista"]
+    expected = []
+    for scenario_id in order:
+        expected += [("start", "ballista", 1)] + [("run", "ballista", scenario_id)] * 4 + [("stop", "ballista", 1)]
+    assert ballista == expected
+
+
+class _Journal(list):
+    """The engine journal that also copies every entry into `events` (keeps the order of the
+    engine's starts and stops among its runs)."""
+
+    def __init__(self, journal, events):
+        super().__init__()
+        self.journal, self.events = journal, events
+
+    def append(self, entry):
+        self.journal.append(entry)
+        self.events.append(entry)
+
+
+# --- Emptying swap before every block -----------------------------------------------------------
+
+
+def test_swap_is_emptied_before_every_block(tmp_path):
+    """Before the control runs of every block (the previous block's engine is stopped), so that
+    pages another block left in swap never come back during a measured run."""
+    factory = make_factory()
+    summary = run(tmp_path, factory=factory, swap_reset=lambda: factory.log.append(("swap reset",)))
+    assert [e[:2] for e in factory.log if e[0] in ("start", "swap reset")] == [
+        ("start", "polars_bio_ref"),
+        ("swap reset",), ("start", "polars_bio"), ("start", "polars_bio"),
+        ("swap reset",), ("start", "ballista"), ("start", "ballista"),
+    ]
+    assert summary.ok
+
+
+def test_swap_is_emptied_before_a_repeated_block(tmp_path):
+    factory = _control_times(tmp_path, [1.0, 2.0, 1.0, 1.0])
+    resets: list[int] = []
+    run(tmp_path, cfg=config(variants=["ballista"], control_tolerance=0.1), factory=factory,
+        swap_reset=lambda: resets.append(1))
+    assert len(resets) == 2
+
+
+def test_failed_swap_reset_is_a_series_failure_and_the_block_still_runs(tmp_path):
+    def swap_reset():
+        raise orch.SwapResetError("not enough memory to take the pages back from swap")
+
+    lines: list[str] = []
+    summary = run(tmp_path, swap_reset=swap_reset, out=lines.append)
+    assert summary.failures == [
+        "polars_bio P=1: swap reset failed: not enough memory to take the pages back from swap",
+        "ballista P=1: swap reset failed: not enough memory to take the pages back from swap",
+    ]
+    assert block(rows(summary), "ballista")["valid"].all()
+    assert any("swap reset failed" in line for line in lines)
+
+
+def test_swap_reset_command_runs_the_given_command(tmp_path):
+    marker = tmp_path / "reset"
+    orch.swap_reset_command(f"touch {marker}")()
+    assert marker.exists()
+
+
+def test_failing_swap_reset_command_names_its_error(tmp_path):
+    reset = orch.swap_reset_command(f"{sys.executable} -c \"import sys; sys.exit('swapoff failed')\"")
+    with pytest.raises(orch.SwapResetError, match="swapoff failed"):
+        reset()
+
+
+def test_main_empties_swap_before_the_preflight(tmp_path, monkeypatch):
+    """With --swap-reset the series empties swap at the start (so the preflight finds it empty)
+    and passes the command on to the blocks."""
+    events: list[str] = []
+    monkeypatch.setattr(orch, "swap_reset_command", lambda command: lambda: events.append(f"reset: {command}"))
+    monkeypatch.setattr(orch, "preflight", lambda *args, **kwargs: events.append("preflight"))
+    captured = {}
+
+    def run_series(cfg, **kwargs):
+        captured.update(kwargs)
+        raise orch.SeriesError("stop here")
+
+    monkeypatch.setattr(orch, "run_series", run_series)
+    monkeypatch.setattr(orch.os, "sched_setaffinity", lambda *args: None)
+    root = _fixture_data(tmp_path / "data")
+    cfg = tmp_path / "series.yaml"
+    cfg.write_text(yaml.safe_dump({
+        "series": "s", "scenarios": [{"op": "overlap", "pair": "1-2"}],
+        "control": {"op": "overlap", "pair": "1-2"},
+        "variants": ["polars_bio"], "parallelism": [1], "seed": 1,
+    }))
+    orch.main([str(cfg), "--data-root", str(root), "--results-dir", str(tmp_path / "results"),
+               "--swap-reset", "sudo -n /usr/local/sbin/reset-swap"])
+    assert events == ["reset: sudo -n /usr/local/sbin/reset-swap", "preflight"]
+    captured["swap_reset"]()
+    assert events[-1] == "reset: sudo -n /usr/local/sbin/reset-swap"
+
+
+def test_main_stops_when_the_swap_reset_fails(tmp_path, monkeypatch, capsys):
+    root = _fixture_data(tmp_path / "data")
+    cfg = tmp_path / "series.yaml"
+    cfg.write_text(yaml.safe_dump({
+        "series": "s", "scenarios": [{"op": "overlap", "pair": "1-2"}],
+        "control": {"op": "overlap", "pair": "1-2"},
+        "variants": ["polars_bio"], "parallelism": [1], "seed": 1,
+    }))
+    code = orch.main([str(cfg), "--data-root", str(root), "--results-dir", str(tmp_path / "results"),
+                      "--swap-reset", "false"])
+    assert code == 2
+    assert "swap reset" in capsys.readouterr().err
+    assert not (tmp_path / "results").exists()
+
+
+# --- Sampled PSS --------------------------------------------------------------------------------
+
+
+def _pss_values(table):
+    """A probe.pss that returns, for every pid, the next value of its list (the last one repeats)."""
+    calls: dict[int, int] = {}
+
+    def pss(pid):
+        values = table[pid]
+        i = calls.get(pid, 0)
+        calls[pid] = i + 1
+        pss_value = values[min(i, len(values) - 1)]
+        return {"pss": pss_value, "pss_anon": pss_value * 3 // 4, "pss_file": pss_value // 4}
+
+    return pss
+
+
+def test_pss_of_the_engine_and_the_runner_is_sampled_during_a_run(tmp_path, monkeypatch):
+    """Engine processes by name, the runner's whole process group as `runner`; the base PSS of
+    the engine processes is read before the run."""
+    monkeypatch.setattr(orch, "PSS_INTERVAL_S", 0.0)
+    runner_pids: list[int] = []
+
+    def group_pids(pgrp):
+        runner_pids.append(pgrp)
+        return [pgrp]
+
+    def pss(pid):
+        if pid in (4242, 4243):
+            value = {4242: 400, 4243: 800}[pid]
+        else:
+            value = 40
+        return {"pss": value, "pss_anon": value // 2, "pss_file": value // 4}
+
+    def customize(engine):
+        if engine.variant == "ballista":
+            engine.pids = {"executor_1": 4242, "executor_2": 4243}
+
+    def args_for(variant, n, scenario):
+        return ["--sleep", "0.3"]
+
+    summary = run(tmp_path, cfg=config(variants=["ballista"]), factory=make_factory(args_for, customize),
+                  probe=probe(pss=pss, group_pids=group_pids))
+    b = block(rows(summary), "ballista")
+    assert set(b["peak_pss"]) == {json.dumps({"executor_1": 400, "executor_2": 800, "runner": 40})}
+    assert set(b["peak_pss_sum"]) == {1240}
+    assert set(b["peak_pss_anon_sum"]) == {620}
+    assert set(b["peak_pss_file_sum"]) == {310}
+    assert set(b["base_pss"]) == {json.dumps({"executor_1": 400, "executor_2": 800})}
+    assert (b["pss_samples"] >= 2).all()
+    assert runner_pids and all(pid != os.getpid() for pid in runner_pids)
+
+
+def test_peak_pss_sum_is_the_largest_sum_of_one_sample(tmp_path, monkeypatch):
+    """Two processes peaking at different moments: the peak of the sum is that of one sample,
+    not the sum of the processes' own peaks (which `peak_pss` keeps)."""
+    monkeypatch.setattr(orch, "PSS_INTERVAL_S", 0.0)
+    table = {4242: [0, 100, 300, 100], 4243: [0, 300, 100, 100]}
+    pss_fn = _pss_values(table)
+
+    def probe_pss(pid):
+        return pss_fn(pid) if pid in table else {"pss": 0, "pss_anon": 0, "pss_file": 0}
+
+    def customize(engine):
+        if engine.variant == "ballista":
+            engine.pids = {"executor_1": 4242, "executor_2": 4243}
+
+    cfg = config(variants=["ballista"], scenarios=[{"op": "overlap", "pair": "1-2"}], warmup=0, repeats=1)
+    summary = run(tmp_path, cfg=cfg, factory=make_factory(lambda v, n, s: ["--sleep", "0.5"], customize),
+                  probe=probe(pss=probe_pss))
+    b = block(rows(summary), "ballista")
+    assert b.height == 1
+    assert json.loads(b["peak_pss"][0]) == {"executor_1": 300, "executor_2": 300, "runner": 0}
+    assert b["peak_pss_sum"][0] == 400
+    assert json.loads(b["base_pss"][0]) == {"executor_1": 0, "executor_2": 0}
+
+
+def test_pss_of_a_vanished_process_is_left_out(tmp_path, monkeypatch):
+    monkeypatch.setattr(orch, "PSS_INTERVAL_S", 0.0)
+
+    def pss(pid):
+        if pid == 4243:
+            raise FileNotFoundError(f"/proc/{pid}/smaps_rollup")
+        return {"pss": 100, "pss_anon": 60, "pss_file": 40}
+
+    def customize(engine):
+        if engine.variant == "ballista":
+            engine.pids = {"executor_1": 4242, "executor_2": 4243}
+
+    summary = run(tmp_path, cfg=config(variants=["ballista"]), factory=make_factory(customize=customize),
+                  probe=probe(pss=pss))
+    b = block(rows(summary), "ballista")
+    assert b["valid"].all()
+    assert set(b["base_pss"]) == {json.dumps({"executor_1": 100})}
+    assert all(set(json.loads(p)) == {"executor_1", "runner"} for p in b["peak_pss"])
+
+
+def test_skipped_runs_have_no_pss(tmp_path):
+    cfg = config(skip=[{"variant": "ballista", "scenario": "merge/1", "reason": "too big"}])
+    df = rows(run(tmp_path, cfg=cfg))
+    skipped = block(df, "ballista").filter(pl.col("scenario_id") == "merge/1")
+    assert skipped.height == 1
+    assert skipped.select("peak_pss", "peak_pss_sum", "base_pss", "pss_samples").null_count().row(0) == (1, 1, 1, 1)

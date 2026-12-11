@@ -123,7 +123,35 @@ def test_summary_names_the_endpoint_of_every_variant(tmp_path):
         "parallelism": [2, 2], "smt": [False, False], "n_valid": [5, 5], "median_s": [0.1, 0.2],
         "min_s": [0.1, 0.2], "max_s": [0.1, 0.2], "speedup_self": [1.0, 1.0],
         "speedup_vs_polars_bio_1": [1.0, 1.0], "missing_reason": [None, None],
+        "peak_rss_sum_mib": [100.0, 200.0], "peak_pss_sum_mib": [None, 150.0],
     })
     text = _markdown(summary)
     assert "| variant | endpoint | P |" in text
     assert "| ballista | compute | 2 |" in text and "| sail_stream_py | deliver to Python | 2 |" in text
+
+
+def test_series_without_pss_columns_loads_with_them_empty(tmp_path):
+    """Series measured before PSS was sampled (2026-12-11) still report: their PSS columns are null."""
+    old = frame([row()]).drop(report.PSS_COLUMNS)
+    old.write_parquet(tmp_path / "runs.parquet")
+    df = report.load_runs(tmp_path)
+    assert df.schema == pl.Schema(SCHEMA)
+    assert df.select(report.PSS_COLUMNS).null_count().row(0) == (1,) * len(report.PSS_COLUMNS)
+
+
+def test_summary_has_medians_of_peak_memory_of_valid_runs():
+    mib = 2**20
+    rows = [row(rep=i + 1, peak_rss_sum=r * mib, peak_pss_sum=p * mib)
+            for i, (r, p) in enumerate([(100, 50), (300, 70), (200, 60)])]
+    rows.append(row(valid=False, invalid_reason="swap: pswpout +1", peak_rss_sum=9000 * mib, peak_pss_sum=9000 * mib))
+    c = report.summarize(frame(rows)).row(0, named=True)
+    assert (c["peak_rss_sum_mib"], c["peak_pss_sum_mib"]) == (200.0, 60.0)
+
+
+def test_summary_markdown_shows_peak_memory():
+    from bench.report import _markdown
+
+    s = report.summarize(frame([row(peak_rss_sum=300 * 2**20, peak_pss_sum=None)]))
+    text = _markdown(s)
+    assert "| peak RSS sum [MiB] | peak PSS sum [MiB] |" in text
+    assert "| 300 | - |" in text

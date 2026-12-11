@@ -1,7 +1,9 @@
 # Engines comparison series: polars-bio, Ballista and Sail on the same kernels
 # (genomics-interval-kernels: the same index, planning, probe kernels and checksum in both
 # engines, the same pinned commit - checked by the preflight), at P = 1, 2, 4 and 8 CPUs.
-#   uv run python -m bench.orchestrator bench/conf/engines_compare.yaml
+#   uv run python -m bench.orchestrator bench/conf/engines_compare.yaml \
+#       --swap-reset "sudo -n /usr/local/sbin/reset-swap"
+# (--swap-reset: swap emptied before the preflight and before every block; README, Run protocol.)
 # Report: uv run python -m bench.report bench/results/engines_compare/<time>
 # Before it: bench/conf/engines_compare_smoke.yaml (a short run of every variant).
 #
@@ -37,8 +39,9 @@
 # the probe input (Sail reads datasets 1 and 2 with fewer than P tasks at P = 4 and 8 resp. 8;
 # README, "Parts of the input in Sail").
 #
-# Runs (bench/orchestrator.py, run_block): a block = 2·10 control runs + (1 warm-up + 5 rounds)
-# × 31 scenarios = 206 runs; sail_right blocks 2·10 + 6·6 = 56; 32 blocks = 28·206 + 4·56 =
+# Runs (bench/orchestrator.py, run_block): a block = 2·10 control runs + 31 scenarios, each on a
+# freshly started engine with its warm-up and 5 rounds one after another (since 2026-12-11; the
+# series of 2026-12-05 and 2026-12-08 started the engine once per block) = 206 runs; sail_right blocks 2·10 + 6·6 = 56; 32 blocks = 28·206 + 4·56 =
 # 5992 runs (fewer the cells skipped below - polars_bio overlap 7-8 at P = 8, sail_stream_py
 # overlap 7-8 and 8-7, sail_right overlap 7-8 at P = 8 - and the P = 8 blocks on a machine
 # without 8 CPUs outside the system core), plus the reference runs. The series of 2026-12-05

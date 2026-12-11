@@ -42,6 +42,14 @@ SCHEMA = {
     "peak_rss": pl.Utf8,  # JSON: process -> bytes
     "peak_rss_sum": pl.Int64,  # an upper estimate of memory
     "base_rss": pl.Utf8,  # JSON: long-lived process -> RSS right after the peak was reset
+    # Proportional set size, sampled during the run (orchestrator.PssSampler): a page shared by
+    # k processes counts 1/k in each, so the sum does not count a mapped file several times.
+    "peak_pss": pl.Utf8,  # JSON: process (engine processes; "runner" - the runner's process group) -> peak PSS
+    "peak_pss_sum": pl.Int64,  # the largest sum of PSS over the processes in one sample
+    "peak_pss_anon_sum": pl.Int64,  # the same for the anonymous part (heap; can only go to swap)
+    "peak_pss_file_sum": pl.Int64,  # the same for the file-backed part (mapped files; reclaimable)
+    "base_pss": pl.Utf8,  # JSON: engine process -> PSS before the run
+    "pss_samples": pl.Int64,  # samples taken (one at the start, then every PSS_INTERVAL_S)
     "shuffle_bytes": pl.Int64,
     "broadcast_bytes": pl.Int64,  # bytes of broadcast payloads (Ballista before index-once; null since)
     "pswpout_delta": pl.Int64,

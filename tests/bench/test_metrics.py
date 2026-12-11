@@ -35,11 +35,28 @@ pgfault 123
 """
 
 
+SMAPS_ROLLUP = """5581d4c1e000-7ffd4d3fc000 ---p 00000000 00:00 0                          [rollup]
+Rss:              300000 kB
+Pss:              180000 kB
+Pss_Dirty:         90000 kB
+Pss_Anon:          90000 kB
+Pss_File:          88000 kB
+Pss_Shmem:          2000 kB
+Shared_Clean:     200000 kB
+"""
+
+
+def _stat(pid: int, pgrp: int, comm: str = "python3") -> str:
+    """/proc/<pid>/stat: pid (comm) state ppid pgrp session ..."""
+    return f"{pid} ({comm}) S 1 {pgrp} {pgrp} 0 -1 4194560 0 0 0 0\n"
+
+
 @pytest.fixture
 def fake_proc(tmp_path):
     (tmp_path / "4242").mkdir()
     (tmp_path / "4242" / "status").write_text(STATUS)
     (tmp_path / "4242" / "clear_refs").write_text("")
+    (tmp_path / "4242" / "smaps_rollup").write_text(SMAPS_ROLLUP)
     (tmp_path / "meminfo").write_text(MEMINFO)
     (tmp_path / "vmstat").write_text(VMSTAT)
     return tmp_path
@@ -129,3 +146,36 @@ def test_swap_used_is_total_minus_free(fake_proc):
 
 def test_real_swap_usage_is_readable():
     assert metrics.swap_used() >= 0
+
+
+def test_pss_reads_smaps_rollup_in_bytes(fake_proc):
+    """PSS and its anonymous and file parts (shmem is in pss, not in either part)."""
+    assert metrics.pss(4242, fake_proc) == {
+        "pss": 180000 * 1024, "pss_anon": 90000 * 1024, "pss_file": 88000 * 1024,
+    }
+
+
+def test_pss_of_a_missing_process_raises(fake_proc):
+    with pytest.raises(FileNotFoundError):
+        metrics.pss(9999, fake_proc)
+
+
+def test_real_pss_is_at_most_rss():
+    measured = metrics.pss()
+    assert 0 < measured["pss"] <= metrics.rss()
+    assert measured["pss_anon"] + measured["pss_file"] <= measured["pss"]
+
+
+def test_group_pids_finds_the_members_of_a_process_group(tmp_path):
+    """Members of group 100 - the leader and its child, also a child whose name holds spaces and
+    parentheses; another group, a vanished process and non-process entries are left out."""
+    for pid, pgrp, comm in ((100, 100, "python3"), (101, 100, "bench client (x)"), (200, 200, "other")):
+        (tmp_path / str(pid)).mkdir()
+        (tmp_path / str(pid) / "stat").write_text(_stat(pid, pgrp, comm))
+    (tmp_path / "300").mkdir()  # vanished: no stat file
+    (tmp_path / "meminfo").write_text(MEMINFO)
+    assert sorted(metrics.group_pids(100, tmp_path)) == [100, 101]
+
+
+def test_real_group_pids_include_this_process():
+    assert os.getpid() in metrics.group_pids(os.getpgid(0))

@@ -1,11 +1,13 @@
-"""Orchestrator of a measurement series: the reference run, then blocks (variant × P) — control
-runs, warm-up, rounds in a random order derived from the seed, control runs — with validation of
-every run and one result row per run. Block CPUs come from the machine layout (bench/cpus.py);
-a block with a P larger than the number of CPUs outside the system core is skipped with a stated
-reason (one row per scenario) and does not spoil the exit code.
+"""Orchestrator of a measurement series: the reference run, then blocks (variant × P) — swap
+emptied (with --swap-reset), control runs, the scenarios in a random order derived from the seed,
+each on a freshly started engine (warm-up, then its rounds one after another), control runs —
+with validation of every run and one result row per run. Block CPUs come from the machine layout
+(bench/cpus.py); a block with a P larger than the number of CPUs outside the system core is
+skipped with a stated reason (one row per scenario) and does not spoil the exit code.
 
 Usage (a measurement series: only on an idle machine, see README, Run protocol):
-    uv run python -m bench.orchestrator bench/conf/smoke.yaml [--ballista-profile debug]
+    uv run python -m bench.orchestrator bench/conf/smoke.yaml [--ballista-profile debug] \
+        [--swap-reset "sudo -n /usr/local/sbin/reset-swap"]
 Exit codes: 0 — the series passed (every invalid run is on the expected_invalid list);
 1 — unexpected invalid runs or interrupted blocks; 2 — a configuration error, missing data or
 missing binaries (before the first measurement)."""
@@ -21,6 +23,7 @@ import json
 import os
 import platform
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -60,10 +63,18 @@ HARD_STOP_GRACE_S = 3.0
 SKIPPED_P_REASON = "skipped: P exceeds available CPUs"
 #: Prefix of the reason of a cell the configuration skips (`skip`, bench/config.py).
 SKIPPED_BY_CONFIG = "skipped by configuration: "
+#: How often, in seconds, the PSS of the engine processes and the runner is sampled during a run.
+#: Reading smaps_rollup walks a process's page tables (~10 ms per GiB resident, on the system
+#: core, where the client also runs), so it is sampled less often than the runner is polled.
+PSS_INTERVAL_S = 0.5
+#: How long the swap reset command may take (it moves the pages in swap back to memory).
+SWAP_RESET_TIMEOUT_S = 600
 
 _METRIC_KEYS = (
     "valid", "invalid_reason", "rows", "checksum", "t_total_s", "wall_s", "phases", "extra",
-    "peak_rss", "peak_rss_sum", "base_rss", "shuffle_bytes", "broadcast_bytes", "pswpout_delta", "pswpin_delta",
+    "peak_rss", "peak_rss_sum", "base_rss", "peak_pss", "peak_pss_sum", "peak_pss_anon_sum",
+    "peak_pss_file_sum", "base_pss", "pss_samples", "shuffle_bytes", "broadcast_bytes",
+    "pswpout_delta", "pswpin_delta",
 )
 
 
@@ -78,6 +89,9 @@ class Probe:
     reset_peak_rss: Callable[[int], None] = metrics.reset_peak_rss
     rss: Callable[[int], int] = metrics.rss
     dir_size: Callable[[Path], int] = metrics.dir_size
+    pss: Callable[[int], dict[str, int]] = metrics.pss
+    group_pids: Callable[[int], list[int]] = metrics.group_pids
+    swap_used: Callable[[], int] = metrics.swap_used
 
 
 @dataclass
@@ -113,18 +127,104 @@ class SeriesError(RuntimeError):
     """Series aborted: a scenario without a reference result."""
 
 
+class SwapResetError(RuntimeError):
+    """The swap reset command failed (its message names the reason)."""
+
+
+def swap_reset_command(command: str) -> Callable[[], None]:
+    """A function that runs `command` (split as a shell would) to empty swap, e.g. `sudo -n
+    /usr/local/sbin/reset-swap` on WSL2 (swapoff + swapon); it raises SwapResetError when the
+    command fails, with the end of its output."""
+    argv = shlex.split(command)
+
+    def reset() -> None:
+        try:
+            done = subprocess.run(argv, capture_output=True, text=True, timeout=SWAP_RESET_TIMEOUT_S)
+        except (OSError, subprocess.SubprocessError) as e:
+            raise SwapResetError(f"{command}: {e}") from e
+        if done.returncode != 0:
+            raise SwapResetError(
+                f"{command}: exit code {done.returncode}: {stderr_tail(done.stderr or done.stdout)}"
+            )
+
+    return reset
+
+
+class PssSampler:
+    """Proportional set size (PSS, bench/metrics.py) of the engine processes (by name) and of the
+    runner's process group (`runner`: the runner and what it started, e.g. bench_client under the
+    Python flight runner), sampled during a run. A shared page counts once in the sum - a file
+    that 8 executors map counts 1/8 in each - unlike the sum of peak RSS. Keeps the peak of every
+    process and the peaks of the sums of PSS, of its anonymous part and of its file part over the
+    samples; a process that is gone is left out of a sample."""
+
+    def __init__(self, probe: Probe, pids: dict[str, int]):
+        self.probe, self.pids = probe, pids
+        self.samples = 0
+        self.peak: dict[str, int] = {}
+        self.peak_sum = self.peak_anon = self.peak_file = 0
+
+    def _read(self, pid: int) -> dict[str, int] | None:
+        try:
+            return self.probe.pss(pid)
+        except (OSError, KeyError, ValueError):
+            return None
+
+    def base(self) -> dict[str, int]:
+        """PSS of the engine processes before the run (as base_rss)."""
+        values = {name: self._read(pid) for name, pid in self.pids.items()}
+        return {name: v["pss"] for name, v in values.items() if v is not None}
+
+    def sample(self, runner_pgrp: int) -> None:
+        try:
+            runner = self.probe.group_pids(runner_pgrp)
+        except OSError:
+            runner = []
+        targets = [*self.pids.items(), *(("runner", pid) for pid in runner)]
+        per_process: dict[str, int] = {}
+        total = anon = file = 0
+        for name, pid in targets:
+            v = self._read(pid)
+            if v is None:
+                continue
+            per_process[name] = per_process.get(name, 0) + v["pss"]
+            total, anon, file = total + v["pss"], anon + v["pss_anon"], file + v["pss_file"]
+        if not per_process:
+            return
+        self.samples += 1
+        for name, value in per_process.items():
+            self.peak[name] = max(self.peak.get(name, 0), value)
+        self.peak_sum = max(self.peak_sum, total)
+        self.peak_anon = max(self.peak_anon, anon)
+        self.peak_file = max(self.peak_file, file)
+
+    def measured(self) -> dict:
+        if not self.samples:
+            return {"peak_pss": None, "peak_pss_sum": None, "peak_pss_anon_sum": None,
+                    "peak_pss_file_sum": None, "pss_samples": 0}
+        return {
+            "peak_pss": json.dumps(self.peak),
+            "peak_pss_sum": self.peak_sum,
+            "peak_pss_anon_sum": self.peak_anon,
+            "peak_pss_file_sum": self.peak_file,
+            "pss_samples": self.samples,
+        }
+
+
 def _settle(seconds: float) -> None:
     """Pause before a run (a separate function so that tests can replace it)."""
     time.sleep(seconds)
 
 
 def execute(command: Command, *, timeout_s: float, mem_floor: int, probe: Probe, scratch: Path,
-            dead: Callable[[], list[str]] = lambda: []) -> Outcome:
+            dead: Callable[[], list[str]] = lambda: [],
+            sample: Callable[[int], None] | None = None) -> Outcome:
     """Run the runner with its output going to files — pipes could deadlock a runner that floods
     stderr — while watching the time limit, the memory guard and the engine processes (`dead`:
     names of processes that died); kills the runner's whole process group - also after the
     runner has exited, so a child it left behind (bench_client under the Python flight runner)
-    does not run on into the next run."""
+    does not run on into the next run. `sample` (PssSampler.sample) gets the runner's process
+    group at the start and then every PSS_INTERVAL_S."""
     out_path, err_path = scratch / "stdout.txt", scratch / "stderr.txt"
     killed: str | None = None
     t0 = time.monotonic()
@@ -133,8 +233,12 @@ def execute(command: Command, *, timeout_s: float, mem_floor: int, probe: Probe,
             command.argv, cwd=command.cwd, env=command.env, stdout=out, stderr=err,
             start_new_session=True,
         )
+        next_sample = t0
         try:
             while proc.poll() is None:
+                if sample is not None and time.monotonic() >= next_sample:
+                    sample(proc.pid)
+                    next_sample = time.monotonic() + PSS_INTERVAL_S
                 if time.monotonic() - t0 > timeout_s:
                     killed = "timeout"
                 else:
@@ -279,9 +383,9 @@ class _Series:
     """State of one series: configuration, engines, metric sources, output and summary."""
 
     def __init__(self, cfg, factory, probe, mem_floor, directory, scratch, writer, out, summary, profile,
-                 layout: CpuLayout):
+                 layout: CpuLayout, swap_reset: Callable[[], None] | None = None):
         self.cfg, self.factory, self.probe, self.mem_floor = cfg, factory, probe, mem_floor
-        self.layout = layout
+        self.layout, self.swap_reset = layout, swap_reset
         self.directory, self.scratch, self.writer, self.out, self.summary = directory, scratch, writer, out, summary
         self.env_records: dict[str, dict[str, str]] = {}
         self.failed_logs = 0
@@ -350,34 +454,28 @@ class _Series:
             for scenario in self.cfg.scenarios
         ])
 
-    def explain_pass(self, engine, block: Block, skipped: dict[str, str]) -> None:
-        """An extra, unmeasured EXPLAIN ANALYZE run of every scenario: the plan with operator
-        metrics goes to a file; it does not enter the results. A failure → the series summary
-        (the series exits with code 1). Scenarios skipped in the block's measurements
-        (`skipped`: id → reason) are not run and add no failure — the measurement rows already
-        carry the reason. After a killed run the engine is restarted."""
-        for scenario in self.cfg.scenarios:
-            if scenario.id in skipped:
-                self.out(f"{block.label}: EXPLAIN ANALYZE {scenario.id} skipped ({skipped[scenario.id]})")
-                continue
-            target = (self.directory / "explain" / f"{block.variant}-p{block.parallelism}"
-                      / f"{scenario.id.replace('/', '_')}.txt")
-            command = engine.explain_command(
-                scenario, target, _engine_mode(engine, self.cfg.run_mode(validating=False))
-            )
-            if command is None:
-                return
-            target.parent.mkdir(parents=True, exist_ok=True)
-            self.out(f"{block.label}: EXPLAIN ANALYZE {scenario.id}")
-            outcome = execute(
-                command, timeout_s=self.cfg.timeout_s, mem_floor=self.mem_floor, probe=self.probe,
-                scratch=self.scratch, dead=engine.dead,
-            )
-            if outcome.killed or outcome.returncode != 0 or not target.exists() or not target.stat().st_size:
-                why = outcome.killed or stderr_tail(outcome.stderr)
-                self.summary.failures.append(f"{block.label}: EXPLAIN ANALYZE {scenario.id}: {why}")
-            if outcome.killed:
-                engine.restart(grace_s=HARD_STOP_GRACE_S)
+    def explain(self, engine, block: Block, scenario: Scenario) -> bool:
+        """An extra, unmeasured EXPLAIN ANALYZE run of the scenario, the last run on its engine:
+        the plan with operator metrics goes to a file; it does not enter the results. A failure
+        → the series summary (the series exits with code 1). True = the run was killed (the
+        engine is then stopped hard)."""
+        target = (self.directory / "explain" / f"{block.variant}-p{block.parallelism}"
+                  / f"{scenario.id.replace('/', '_')}.txt")
+        command = engine.explain_command(
+            scenario, target, _engine_mode(engine, self.cfg.run_mode(validating=False))
+        )
+        if command is None:
+            return False
+        target.parent.mkdir(parents=True, exist_ok=True)
+        self.out(f"{block.label}: EXPLAIN ANALYZE {scenario.id}")
+        outcome = execute(
+            command, timeout_s=self.cfg.timeout_s, mem_floor=self.mem_floor, probe=self.probe,
+            scratch=self.scratch, dead=engine.dead,
+        )
+        if outcome.killed or outcome.returncode != 0 or not target.exists() or not target.stat().st_size:
+            why = outcome.killed or stderr_tail(outcome.stderr)
+            self.summary.failures.append(f"{block.label}: EXPLAIN ANALYZE {scenario.id}: {why}")
+        return outcome.killed is not None
 
     def measure(self, engine, scenario: Scenario, expected: Expected | None,
                 label: str, result_mode: str = "full") -> tuple[dict, bool]:
@@ -398,6 +496,8 @@ class _Series:
                 base[name] = self.probe.rss(pid)
             except (OSError, KeyError):
                 pass  # a dead process will be detected when the peak is read after the run
+        sampler = PssSampler(self.probe, pids)
+        base_pss = sampler.base()
         dirs = engine.shuffle_dirs()
         shuffle_before = sum(self.probe.dir_size(d) for d in dirs)
         swap_before, swap_in_before = self.probe.pswpout(), self.probe.pswpin()
@@ -405,6 +505,7 @@ class _Series:
         outcome = execute(
             engine.command(scenario, result_mode), timeout_s=self.cfg.timeout_s,
             mem_floor=self.mem_floor, probe=self.probe, scratch=self.scratch, dead=engine.dead,
+            sample=sampler.sample,
         )
         swap_delta = self.probe.pswpout() - swap_before
         swap_in_delta = self.probe.pswpin() - swap_in_before
@@ -449,6 +550,8 @@ class _Series:
             "peak_rss": json.dumps(peak) if peak else None,
             "peak_rss_sum": sum(peak.values()) if peak else None,
             "base_rss": json.dumps(base) if base else None,
+            **sampler.measured(),
+            "base_pss": json.dumps(base_pss) if base_pss else None,
             "shuffle_bytes": sum(self.probe.dir_size(d) for d in dirs) - shuffle_before if dirs else None,
             "broadcast_bytes": broadcast,
             "pswpout_delta": swap_delta,
@@ -481,10 +584,13 @@ class _Series:
         return expected
 
     def run_block(self, block: Block, attempt: int, expected: dict[str, Expected], rows: list[dict]) -> bool:
-        """A block: control runs → engine start → warm-up → rounds → engine stop → control runs.
-        The control runs measure the machine, so they run while the block's engine is stopped:
-        an engine keeps the memory of earlier queries (Ballista several GiB), which slowed the
-        end control runs down. Rows go to `rows` as they are produced (the caller saves them also
+        """A block: control runs → for every scenario, in an order derived from the seed: engine
+        start → warm-up → its rounds, one after another → (EXPLAIN ANALYZE) → engine stop →
+        control runs. A fresh engine per scenario: an engine keeps memory after a query (the
+        executors of Ballista several GiB at P = 8, the Sail server 2 GiB), so a scenario run
+        after others found less free memory than one run first, and its time depended on its
+        place in the block. The control runs measure the machine, so they run while no engine of
+        the block is running. Rows go to `rows` as they are produced (the caller saves them also
         after an interruption). True = drift or invalid control runs."""
         engine = self.factory(block.variant, block.parallelism)
         control = self.factory(CONTROL_VARIANT, CONTROL_THREADS)
@@ -501,6 +607,9 @@ class _Series:
         # Result mode A: the measured runs report rows only, so a scenario whose validating
         # (warm-up) run was invalid has its measured runs of the block invalidated too.
         failed_validation: dict[str, str] = {}
+        # A run killed on the block's engine (timeout, memory guard, a dead engine process): the
+        # rest of its scenario is skipped and its engine is stopped hard.
+        killed = False
 
         def run(scenario: Scenario, rep: int, *, warmup: bool = False,
                 position: str | None = None) -> dict:
@@ -518,9 +627,12 @@ class _Series:
                     self.cfg.run_mode(validating=warmup),
                 )
                 if restart:
-                    if not is_control:
+                    if is_control:
+                        eng.restart(grace_s=HARD_STOP_GRACE_S)
+                    else:
+                        nonlocal killed
                         skipped[scenario.id] = measured["invalid_reason"]
-                    eng.restart(grace_s=HARD_STOP_GRACE_S)
+                        killed = True
             if not is_control and self.cfg.result_mode == "a":
                 if warmup and not measured["valid"]:
                     failed_validation[scenario.id] = measured["invalid_reason"]
@@ -545,20 +657,23 @@ class _Series:
             return times
 
         start = controls("start")
-        engine.start()
-        try:
-            for w in range(1, self.cfg.warmup + 1):
-                for scenario in round_order(self.cfg, block, f"warmup-{w}"):
-                    if scenario.id not in configured:
-                        run(scenario, 0, warmup=True)
-            for r in range(1, self.cfg.repeats + 1):
-                for scenario in round_order(self.cfg, block, str(r)):
-                    if scenario.id not in configured:
-                        run(scenario, r)
-            if self.cfg.explain:
-                self.explain_pass(engine, block, {**skipped, **configured})
-        finally:
-            engine.stop()
+        for scenario in round_order(self.cfg, block, "scenarios"):
+            if scenario.id in configured:
+                continue
+            killed = False
+            engine.start()
+            try:
+                for _ in range(self.cfg.warmup):
+                    run(scenario, 0, warmup=True)
+                for r in range(1, self.cfg.repeats + 1):
+                    run(scenario, r)
+                if self.cfg.explain and scenario.id not in skipped:
+                    killed = self.explain(engine, block, scenario) or killed
+            finally:
+                if killed:
+                    engine.stop(grace_s=HARD_STOP_GRACE_S)
+                else:
+                    engine.stop()
         end = controls("end")
         reason = control_drift(
             start, end, repeats=self.cfg.control_repeats, tolerance=self.cfg.control_tolerance
@@ -568,8 +683,24 @@ class _Series:
         _invalidate(rows, reason)
         return True
 
+    def reset_swap(self, block: Block) -> None:
+        """Empties swap before a block (its engine not started yet, the previous one stopped):
+        pages earlier blocks left in swap would otherwise come back during measured runs and
+        invalidate them (swap-in). A failure is a series failure; the block still runs."""
+        if self.swap_reset is None:
+            return
+        before = self.probe.swap_used()
+        try:
+            self.swap_reset()
+        except SwapResetError as e:
+            self.summary.failures.append(f"{block.label}: swap reset failed: {e}")
+            self.out(f"{block.label}: swap reset failed - {e}")
+            return
+        self.out(f"{block.label}: swap emptied ({before // 2**20} MiB were in swap)")
+
     def run_block_with_retry(self, block: Block, expected: dict[str, Expected]) -> None:
         for attempt in range(1, MAX_BLOCK_ATTEMPTS + 1):
+            self.reset_swap(block)
             rows: list[dict] = []
             try:
                 drifted = self.run_block(block, attempt, expected, rows)
@@ -624,12 +755,14 @@ def run_series(
     mem_floor: int = MEM_FLOOR_BYTES,
     out: Callable[[str], None] = _print,
     variants_filter: tuple[str, ...] | None = None,
+    swap_reset: Callable[[], None] | None = None,
 ) -> SeriesSummary:
     """A series: the reference run, then blocks (a block with drift is repeated once; a block
     with a P larger than the CPU layout is skipped with a stated reason). Rows go to runs.jsonl
     after every block, and at the end — also after an interruption — to runs.parquet. `layout`:
     the CPU layout (by default read from this machine). `variants_filter`: the variants `--variants`
-    kept (recorded in env.json under `--variants`)."""
+    kept (recorded in env.json under `--variants`). `swap_reset` (swap_reset_command): empties
+    swap before every block; None - swap is not touched."""
     if layout is None:
         layout = read_layout()
     directory = _new_directory(results_dir, cfg.series)
@@ -644,7 +777,7 @@ def run_series(
     summary = SeriesSummary(directory=directory, parquet=directory / "runs.parquet")
     writer = ResultsWriter(directory / "runs.jsonl")
     series = _Series(cfg, factory, probe or Probe(), mem_floor, directory, scratch, writer, out, summary,
-                     profile, layout)
+                     profile, layout, swap_reset)
     if variants_filter is not None:
         series.env_records["--variants"] = {"variants": ",".join(variants_filter)}
     out(f"series {cfg.series}: results in {directory}")
@@ -714,6 +847,11 @@ def main(argv: list[str] | None = None) -> int:
         "--variants", metavar="A,B,...",
         help="run only these variants of the series (comma-separated; default: all of the YAML file)",
     )
+    parser.add_argument(
+        "--swap-reset", metavar="COMMAND",
+        help="command that empties swap, run before the preflight and before every block, e.g. "
+             "'sudo -n /usr/local/sbin/reset-swap' (README, Run protocol); default: swap is not touched",
+    )
     args = parser.parse_args(argv)
     try:
         cfg = load(args.config)
@@ -722,9 +860,15 @@ def main(argv: list[str] | None = None) -> int:
         root = args.data_root if args.data_root is not None else data_dir().parent
         root = root.expanduser().resolve()
         check_data(cfg, root)
+        swap_reset = swap_reset_command(args.swap_reset) if args.swap_reset else None
+        if swap_reset is not None:
+            swap_reset()
         # The layout is read before the orchestrator's affinity is narrowed to the system core (below).
         layout = preflight_checks.cpu_layout()
         preflight(cfg, args.ballista_profile, layout)
+    except SwapResetError as e:
+        print(f"error: swap reset: {e}", file=sys.stderr)
+        return 2
     except (ConfigError, EngineError, OSError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
@@ -735,6 +879,7 @@ def main(argv: list[str] | None = None) -> int:
             cfg, data_root=root, results_dir=args.results_dir.expanduser().resolve(),
             profile=args.ballista_profile, layout=layout,
             variants_filter=cfg.variants if args.variants is not None else None,
+            swap_reset=swap_reset,
         )
     except SeriesError as e:
         print(f"series interrupted: {e}", file=sys.stderr)

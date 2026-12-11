@@ -1,6 +1,7 @@
 """System metrics from /proc: a process's peak memory (VmHWM) and resetting it (clear_refs),
-CPU pinning, available memory (MemAvailable), used swap, swap-outs and swap-ins (pswpout,
-pswpin), and a directory's size (Ballista's shuffle volume).
+its proportional set size (PSS, smaps_rollup), the members of a process group, CPU pinning,
+available memory (MemAvailable), used swap, swap-outs and swap-ins (pswpout, pswpin), and a
+directory's size (Ballista's shuffle volume).
 
 Every function takes the `proc` directory — tests pass fixture files."""
 
@@ -42,6 +43,38 @@ def rss(pid: int | str = "self", proc: Path = PROC) -> int:
 def reset_peak_rss(pid: int | str = "self", proc: Path = PROC) -> None:
     """Reset the peak counter: VmHWM := current RSS (`echo 5 > clear_refs`)."""
     (proc / str(pid) / "clear_refs").write_text("5")
+
+
+def pss(pid: int | str = "self", proc: Path = PROC) -> dict[str, int]:
+    """Proportional set size of a process in bytes (/proc/<pid>/smaps_rollup): `pss` - every
+    resident page divided by the number of processes that map it (a file mapped by 8 processes
+    counts 1/8 in each), `pss_anon` - its anonymous part (heap; can only go to swap),
+    `pss_file` - its file-backed part (mapped files and binaries; the kernel can drop it and
+    read it again). `pss` also holds shared memory (Pss_Shmem), in neither part."""
+    path = proc / str(pid) / "smaps_rollup"
+    return {
+        "pss": _kib_field(path, "Pss"),
+        "pss_anon": _kib_field(path, "Pss_Anon"),
+        "pss_file": _kib_field(path, "Pss_File"),
+    }
+
+
+def group_pids(pgrp: int, proc: Path = PROC) -> list[int]:
+    """Processes of the process group `pgrp` (field 5 of /proc/<pid>/stat); processes that
+    vanish while the list is read are left out."""
+    members = []
+    for entry in proc.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            stat_line = (entry / "stat").read_text()
+        except OSError:
+            continue
+        # The name (field 2) is in parentheses and may contain spaces and parentheses.
+        fields = stat_line.rpartition(")")[2].split()
+        if len(fields) > 2 and int(fields[2]) == pgrp:
+            members.append(int(entry.name))
+    return members
 
 
 def cpus_allowed(pid: int | str = "self", proc: Path = PROC) -> str:
