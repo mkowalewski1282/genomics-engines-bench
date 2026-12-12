@@ -267,7 +267,7 @@ mode A, with two endpoints of the measurement (`VARIANT_ENDPOINT` in `bench/conf
 | Endpoint | Variants | Where the clock stops | What the client has after the run |
 |---|---|---|---|
 | compute | `ballista`, `sail`, `sail_right` | every task has computed its part of the result and returned one row `{rows, checksum}` | the row count (and in the warm-up the checksum) of the result; no row of the result left the engine |
-| deliver to Python | `ballista_flight_py`, `sail_stream_py` | the last row of the result has reached the Python client process | the row count (checksum in the warm-up); every row passed through the client and was released |
+| deliver to Python | `ballista_flight_py`, `sail_flight_py`, `sail_stream_py` | the last row of the result has reached the Python client process | the row count (checksum in the warm-up); every row passed through the client and was released |
 | deliver to Rust | `ballista_flight_rs` | the last row has reached bench_client's Rust receiver | as above, in Rust |
 | both, in-process | `polars_bio` | the last result batch has passed through the runner's Python process | as above: polars-bio computes in the client's own process, so its batches reach Python without a copy |
 
@@ -277,6 +277,13 @@ No variant keeps the result after the run: the result of the largest scenarios (
 row to the user's program. Sail has no Rust client (its query holds a Python function built by
 the PySpark client).
 
+Since genomics-interval-kernels c50977d (2026-12-04) subtract reads the union of df2's intervals
+(sorted, merged with the touching rule of `strict`) instead of querying a tree of the raw intervals
+and sorting the hits for every probe row: the same results, subtract faster in both engines
+(orientational A/B at P = 4: subtract 7-8 and 8-7 about 3-4 times, 5-1 by 24-38%, the other
+subtract scenarios by 10-40%). Subtract times of series before it are not comparable with later
+ones.
+
 The Sail variants (`SAIL_VARIANTS` and `VARIANT_DELIVERY` in `bench/config.py`) differ in
 arguments of the client runner (`bench/runners/sail_runner.py`), not in an environment:
 
@@ -285,12 +292,16 @@ arguments of the client runner (`bench/runners/sail_runner.py`), not in an envir
 | `sail` | the input with fewer rows (`--overlap-side smaller`) | result mode A: one row `{rows, checksum}` per task | `ballista` |
 | `sail_right` | df2 (`--overlap-side right`), as polars-bio; overlap only | as `sail` | `ballista_right` |
 | `sail_stream_py` | as `sail` | every row streamed to the runner over Spark Connect (`--stream`): counted, in the warm-up checksummed, table by table | `ballista_flight_py` |
+| `sail_flight_py` | as `sail` | every row sent by the tasks over Arrow Flight to the runner's receiver (`--flight`; the transport of genomics-interval-kernels and the receiver of `ballista_flight_py`): counted, in the warm-up checksummed, batch by batch; Sail gets one summary row per task | `ballista_flight_py` |
 
-The series has `polars_bio`, `ballista`, `sail`, `sail_right`, `ballista_flight_py` and
-`sail_stream_py`: `ballista` against `sail` compares two engines computing with the same kernels;
-`ballista_flight_py` against `sail_stream_py` compares "compute and deliver every row to Python".
-About 4300 runs, 7-9 hours. Before it, `bench/conf/engines_compare_smoke.yaml` (every variant,
-three scenarios, P = 1 and 4, about 10 minutes) checks that every run is valid. Both follow the
+The series has `polars_bio`, `ballista`, `sail`, `sail_right`, `ballista_flight_py`,
+`ballista_flight_rs`, `sail_stream_py` and `sail_flight_py`: `ballista` against `sail` compares
+two engines computing with the same kernels; `ballista_flight_py` against `sail_flight_py`
+compares "compute and deliver every row to Python" with the same transport, and `sail_stream_py`
+shows Sail's own delivery (Spark Connect). About 6000 runs, 10-12 hours; `--variants a,b,...`
+runs a part of a series (recorded in its `env.json`). Before it,
+`bench/conf/engines_compare_smoke.yaml` (every variant, three scenarios, P = 1 and 4, about 10
+minutes) checks that every run is valid. Both follow the
 [Run protocol](#run-protocol), with release builds of both engines:
 
 ```bash
@@ -306,8 +317,9 @@ module of sail-genomics; neither polars-bio nor polars is loaded in it. The runn
 native module before the clock as well. In result mode A a Sail run reports `extra.tasks` (the
 rows of the tasks; merge returns one row, from its final task); a `sail_stream_py` run reports
 `phases.last_batch_s`, `extra.tables` and `extra.median_table_rows`; every Sail run reports
-`extra.kernels_source`. `sail_stream_py` runs its receiver with the allocator settings of
-`ballista_flight_py` (`PYTHON_RECEIVER_ENV`).
+`extra.kernels_source`. A `sail_flight_py` run reports `extra.transport = "flight"`,
+`extra.streams` and `extra.tasks`. `sail_stream_py` and `sail_flight_py` run their receiver with
+the allocator settings of `ballista_flight_py` (`PYTHON_RECEIVER_ENV`).
 
 **Parts of the input in Sail.** Ballista splits the probe input into P equal row ranges; Sail
 splits it into groups of whole files by bytes. On databio-8p (8 equal files per dataset) Sail
@@ -343,6 +355,9 @@ differ in (sail-genomics TECHNICAL.md, "Differences from ballista-genomics"):
   (7-8, 8-7, about 10 GB) therefore do not fit in the server's memory and are skipped for
   `sail_stream_py` (probe of 2026-12-03: the server grew by 180-800 MB/s at P = 1-8, also with
   a plain map function without the native module).
+  `sail_flight_py` bypasses that path: its tasks send their batches over Arrow Flight with the
+  transport `ballista_flight_py` uses (genomics-interval-kernels, `flight_stream`), with flow
+  control, so it runs every scenario, overlap 7-8 and 8-7 included.
 
 ## Run protocol
 
@@ -351,8 +366,16 @@ A series is a list of blocks, one per (engine, P). Each block follows the same p
 - **Reference.** Before the blocks, every scenario is run once on polars-bio with 1 partition. Its
   row count and checksum are the reference, and the result of every later run is compared with it.
   A run with a different row count or checksum is invalid.
-- **Warm-up.** Warm-up rounds run before the measured repeats. They are recorded but marked as
-  warm-up and excluded from the medians.
+- **An engine per scenario.** The scenarios of a block run in a random order derived from the
+  seed. Each one gets a freshly started engine: a warm-up run (it checks the checksum), then its
+  measured repeats one after another, then the engine stops. An engine keeps memory after a query
+  (at P = 8 the executors of Ballista together 2.4-3.3 GiB, the Sail server 2.1-2.5 GiB), so a
+  scenario run after others found less free memory than the same scenario run first: in the
+  series of 2026-12-08, when the engine started once per block, the index build of Ballista
+  nearest 7-8 at P = 8 took 5.0 s in its warm-up and 9.3-14 s in later rounds. Series before
+  2026-12-11 started the engine once per block and ran the scenarios in interleaved rounds.
+- **Warm-up.** The warm-up run of a scenario runs before its measured repeats. It is recorded but
+  marked as warm-up and excluded from the medians.
 - **Control run.** Before the block's engine starts and after it stops, the same control task runs
   (10 times by default): overlap 7-0 on polars-bio with 2 threads, pinned to both threads of the
   first non-system core (or to the first two CPUs outside the system core on a machine without
@@ -362,14 +385,30 @@ A series is a list of blocks, one per (engine, P). Each block follows the same p
   the block is invalid (default tolerance 10%) and is repeated once; if the second attempt drifts
   too, it stays invalid. Fewer than half valid control runs at either end also invalidates the
   block.
+- **Index directory of Ballista.** In index mode `shared` one executor writes the index to a file
+  that the others map (`BIO_INDEX_DIR`). The benchmark puts that directory on the tmpfs
+  `/dev/shm` (in the block's temporary directory on a system without it), so the file stays in
+  memory and never goes to disk. On ext4 the index file of nearest 7-8 (797 MB) was larger than
+  the dirty pages the kernel lets wait for writeback, so its writing was throttled to the speed of
+  the disk: 3-13 s of a query of 5-15 s on the validation laptop, for a file removed right after
+  the query. Sail and polars-bio keep their index in the memory of their one process. The
+  preflight refuses to start while index directories of a killed series are left on `/dev/shm`
+  (they hold memory).
 - **Settle time.** Every run is preceded by a pause (`settle_s`: 3 s in the shipped configurations,
   0 when a configuration leaves it out). It lets WSL2 return memory to the host. With it, the
   control-run noise was 1.8% (the control task measured 20 times in a row, 2026-10-10, validation
   laptop).
 - **Swap.** A series starts only from empty swap (the preflight refuses to start otherwise). A run
-  that increases `pswpout` or `pswpin` is invalid.
+  that increases `pswpout` or `pswpin` is invalid. With `--swap-reset COMMAND` the orchestrator
+  empties swap with that command before the preflight and before every block (also a repeated
+  one), while no engine of the series runs; on the validation laptop (WSL2)
+  `--swap-reset "sudo -n /usr/local/sbin/reset-swap"`, a root-owned script allowed without a
+  password that runs `swapoff` and `swapon` on the swap device. Without it, pages a block pushed to
+  swap came back during the runs of later blocks and invalidated them (swap-in; 280 runs in the
+  series of 2026-12-08). A failed reset is a series failure; the block still runs.
 - **Memory guard and timeout.** A run is killed when available memory falls below 300 MiB or when
-  it exceeds the time limit (`timeout_s`, 1200 s by default); it is recorded as invalid with the reason, and the engine restarts.
+  it exceeds the time limit (`timeout_s`, 1200 s by default); it is recorded as invalid with the
+  reason, the rest of its scenario in the block is skipped, and its engine is stopped at once.
 - **Preflight.** Before the first run the tool checks that the data of every scenario is present,
   that the CPU topology can be read and leaves P = 1 and the two control-run CPUs outside the
   system core, that swap is empty, that `taskset` is installed and `pysail` can be imported (series
@@ -429,26 +468,36 @@ in Windows (and limit memory with `memory=` in `.wslconfig`); on native Linux ru
 `bench.report` writes one section per scenario (`## <op> <pair>`, or `## merge <dataset>`) with a
 table:
 
-| variant | P | n valid | median [s] | min [s] | max [s] | speedup (self) | speedup vs polars-bio P=1 | note |
-|---|---|---|---|---|---|---|---|---|
-| polars_bio | 1 | 1 | 0.166 | 0.166 | 0.166 | 1.00 | 1.00 |  |
-| polars_bio | 2 | 1 | 0.125 | 0.125 | 0.125 | 1.33 | 1.33 |  |
-| ballista | 2 | 1 | 1.618 | 1.618 | 1.618 | 1.53 | 0.10 |  |
-| sail | 2 | 1 | 0.342 | 0.342 | 0.342 | 1.09 | 0.49 |  |
+| variant | endpoint | P | n valid | median [s] | min [s] | max [s] | speedup (self) | speedup vs polars-bio P=1 | peak RSS sum [MiB] | peak PSS sum [MiB] | note |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| polars_bio | compute, in-process Python | 1 | 1 | 1.084 | 1.084 | 1.084 | 1.00 | 1.00 | 461 | 449 |  |
+| ballista | compute | 1 | 1 | 1.068 | 1.068 | 1.068 | 1.00 | 1.01 | 382 | 342 |  |
+| ballista | compute | 4 | 1 | 0.583 | 0.583 | 0.583 | 1.83 | 1.86 | 789 | 303 |  |
+| sail | compute | 4 | 1 | 0.565 | 0.565 | 0.565 | - | 1.92 | 784 | 691 |  |
 
-The rows above are abridged from a smoke series (one run per cell, small data; the P = 1 rows of
-`ballista` and `sail` are left out). They only show the shape of the table and are not results.
+The rows above are abridged from a smoke series (nearest 3-7, one run per cell, 2026-12-11; the
+other variants and P values are left out). They only show the shape of the table and are not
+results. The memory columns of `ballista` at P = 4 show the difference between the two measures:
+the scheduler and the four executors share pages (the `ballista_node` binary they all run, the
+index file the executors map), which the sum of peak RSS counts once per process and the sum of
+PSS once.
 
 - `variant`: `polars_bio`, `ballista`, `ballista_local`, `ballista_right`, `ballista_flight_py`,
   `ballista_flight_rs` or `sail` (the Ballista variants of the [index-once
   series](#index-once-series) differ only in their index settings, the
   [result-delivery variants](#result-delivery-variants) in how the result reaches the client).
+- `endpoint`: where the clock stops (`bench/config.py`, `VARIANT_ENDPOINT`).
 - `P`: the parallelism. A trailing `*` marks a point whose CPUs include SMT siblings.
 - `n valid`: the number of valid measured runs behind the median. Invalid runs are not counted.
 - `median`, `min`, `max`: `t_total_s` in seconds over the valid runs.
 - `speedup (self)`: the engine's median at P = 1 divided by its median at this P.
 - `speedup vs polars-bio P=1`: the single-threaded polars-bio median divided by this row's median.
   Below 1.00 means slower than one polars-bio thread.
+- `peak RSS sum`, `peak PSS sum`: medians over the valid runs of `peak_rss_sum` and
+  `peak_pss_sum` in MiB (see [How to read the memory numbers](#how-to-read-the-memory-numbers)).
+  The PSS median takes only runs with at least 3 samples (1 s or longer): a shorter run has only
+  the sample taken as its runner starts. `-` for short runs and for series measured before PSS
+  was sampled.
 - `note`: filled only when a point has no valid run: the most common invalid reason, for example
   `skipped: P exceeds available CPUs`, `control drift 12%` or a checksum mismatch.
 
@@ -456,6 +505,38 @@ The rows above are abridged from a smoke series (one run per cell, small data; t
 time against P for every variant of the series; hollow markers are SMT points. The raw per-run data
 (phases, peak memory, `shuffle_bytes`, `broadcast_bytes`, swap counters, invalid reasons) is in
 `runs.parquet`.
+
+## How to read the memory numbers
+
+`runs.parquet` has two measures of the memory of a run, taken for the engine processes (Ballista:
+the scheduler and the executors; Sail: the server) and for the runner.
+
+- **Peak RSS** (`peak_rss` per process, `peak_rss_sum`, `base_rss`): the peak resident set of
+  each process (`VmHWM`), reset before the run and kept exactly by the kernel. RSS counts every
+  page a process has in memory, also the pages it shares with other processes, so the sum over
+  processes counts a shared page once per process. All Ballista processes run the same
+  `ballista_node` binary, and in index mode `shared` every executor maps the same index file
+  (797 MB for nearest 7-8): at P = 8 the sum of peak RSS counts that file up to 8 times and reached
+  7.4 GiB on a machine with 4.8 GiB of memory without swapping. The sum is an upper bound; the
+  peaks of the processes may also fall at different moments.
+- **Peak PSS** (`peak_pss` per process, `peak_pss_sum`, `peak_pss_anon_sum`, `peak_pss_file_sum`,
+  `peak_pss_shmem_sum`, `base_pss`, `pss_samples`): the proportional set size from `/proc/<pid>/smaps_rollup`. A page
+  shared by k processes counts 1/k in each, so the sum over processes counts the index file and
+  the binary once: it is what the processes together take of the machine's memory. The
+  orchestrator samples it as the runner starts and then every 0.5 s (`PSS_INTERVAL_S` in `bench/orchestrator.py`);
+  `peak_pss_sum` is the largest sum within one sample. `peak_pss_anon_sum` is the anonymous part
+  (heap, buffers): it can leave memory only to swap. `peak_pss_file_sum` is the file-backed part
+  (the binaries, mapped input files): the kernel can drop it under pressure and read it back
+  from disk. `peak_pss_shmem_sum` is the shared-memory part: Ballista's index file mapped from
+  `/dev/shm`; like the anonymous part, it can leave memory only to swap. The PSS of the runner is that of its whole process group (`runner`: e.g. the Python
+  flight runner and the `bench_client` it starts).
+- **Limits.** PSS is sampled: a peak shorter than the interval can be missed, and a run shorter
+  than the interval has one sample, taken as it starts, so compare PSS for runs of a second or
+  more and use peak RSS as the exact bound. Reading `smaps_rollup` walks the page tables of a
+  process (about 10 ms per GiB resident) on the system core, where the client also runs. Neither
+  measure includes memory that no process maps: the page cache of the input files read and the
+  part of an index file in `/dev/shm` not mapped yet use the machine's memory (`MemTotal -
+  MemAvailable`) without belonging to a process.
 
 ## Known limitations
 

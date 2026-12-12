@@ -15,18 +15,30 @@ Result modes (`--result-mode`, as the other runners):
 - with `--stream` (the variant `sail_stream_py`): every row of the result is received while the
   tasks compute and dropped table by table - counted (`count`) or checksummed on arrival
   (`checksum`) - as ballista_flight_runner receives Ballista's stream; `extra.result_mode` is
-  `stream-count` or `stream-checksum`, `extra.receiver` is `python`.
+  `stream-count` or `stream-checksum`, `extra.receiver` is `python`, `extra.transport` is
+  `spark_connect` (Sail's driver and Spark Connect);
+- with `--flight` (the variant `sail_flight_py`): the tasks send every row over Arrow Flight to a
+  receiver in this process (bench/runners/flight_receiver.py, the receiver of ballista_flight_py;
+  the transport of genomics-interval-kernels) while they compute, and Sail returns one summary row
+  per task (`{rows, checksum = 0}`, `result="stream"` of sail_genomics); the rows are counted or
+  checksummed on arrival and dropped; the received rows must equal the rows the tasks report.
+  `extra.transport` is `flight`, `extra.streams` the streams received, `extra.tasks` the summary
+  rows.
 
-Time: from building the query to the last table received; excluding session startup and
+Time: from building the query to the last table received (with `--flight`: to the end of the
+query - a task ends only after the receiver has consumed its stream - and no stream left open);
+the program then holds only the count (or checksum) of the delivered rows; excluding session startup and
 warm-up, and the loading of the native module (`prepare`, before the clock). The first RPC of a session is always `warm_up` (before the clock) — that is when Sail
 starts the session's driver and workers. The tables come from `client.to_table_as_iterator`
 (`sail_genomics.stream_tables`), the stream `toLocalIterator` uses, without converting to rows.
 `phases.first_batch_s`: time to the first table; with `--stream` also `phases.last_batch_s`,
-`extra.tables` and `extra.median_table_rows`. Peak memory: the client process; the server's peak
+`extra.tables` and `extra.median_table_rows`; with `--flight` `phases.first_batch_s` and
+`phases.last_batch_s` are the first and the last batch the receiver got. Peak memory: the client process; the server's peak
 is measured by the orchestrator."""
 
 from __future__ import annotations
 
+import secrets
 import statistics
 import sys
 import time
@@ -73,10 +85,14 @@ def mode_a_summary(tables) -> tuple[int, int, int]:
 
 
 def run(op: str, left: Path, right: Path | None, cols: tuple[str, str, str], remote: str,
-        result_mode: str, overlap_side: str, stream: bool) -> str:
+        result_mode: str, overlap_side: str, stream: bool, flight: bool = False) -> str:
     require_paths(left, right)
+    if stream and flight:
+        raise ValueError("--stream and --flight exclude each other")
     if stream and result_mode not in ("count", "checksum"):
         raise ValueError(f"--stream takes the count or checksum of result mode A, not {result_mode!r}")
+    if flight:
+        return run_flight(op, left, right, cols, remote, result_mode, overlap_side)
     from pyspark.sql import SparkSession
 
     from sail_genomics import build_query, stream_tables
@@ -116,7 +132,8 @@ def run(op: str, left: Path, right: Path | None, cols: tuple[str, str, str], rem
     if stream:
         phases["last_batch_s"] = t_total_s if last_batch_s is None else last_batch_s
         extra.update({
-            "result_mode": f"stream-{result_mode}", "receiver": "python", "tables": len(sizes),
+            "result_mode": f"stream-{result_mode}", "receiver": "python", "transport": "spark_connect",
+            "tables": len(sizes),
             "median_table_rows": statistics.median(sizes) if sizes else 0,
         })
         rows = sum(sizes)
@@ -137,6 +154,58 @@ def run(op: str, left: Path, right: Path | None, cols: tuple[str, str, str], rem
     )
 
 
+def run_flight(op: str, left: Path, right: Path | None, cols: tuple[str, str, str], remote: str,
+               result_mode: str, overlap_side: str) -> str:
+    """`--flight`: the tasks send the result over Arrow Flight to a receiver in this process."""
+    if result_mode not in ("count", "checksum"):
+        raise ValueError(f"--flight takes the count or checksum of result mode A, not {result_mode!r}")
+    from pyspark.sql import SparkSession
+
+    from bench.runners.flight_receiver import FINISH_TIMEOUT_S, FlightReceiver
+    from sail_genomics import build_query, stream_tables
+
+    build = prepare()
+    token = secrets.randbits(64)
+    receiver = FlightReceiver(op, result_mode, token)
+    spark = SparkSession.builder.remote(remote).create()
+    try:
+        warm_up(spark)
+        reset_peak_rss()
+        t0, t0_unix = time.perf_counter(), time.time()
+        df = build_query(spark, op, left, right, cols, result="stream", stream=(receiver.url, token),
+                         overlap_side=overlap_side)
+        summary = list(stream_tables(df))
+        if not receiver.wait_idle(FINISH_TIMEOUT_S):
+            raise RuntimeError(f"streams still open {FINISH_TIMEOUT_S:.0f} s after the query ended")
+        t_total_s = time.perf_counter() - t0
+        peak_rss_bytes = peak_rss()
+        if receiver.errors:
+            raise RuntimeError("; ".join(receiver.errors))
+        reported, _, tasks = mode_a_summary(summary)
+        if receiver.rows != reported:
+            raise RuntimeError(
+                f"received {receiver.rows} rows, the tasks reported {reported} "
+                "(a stream is missing, or a retried task sent its rows twice)"
+            )
+        streams = receiver.streams
+        first, last = receiver.first_batch, receiver.last_batch
+    finally:
+        spark.stop()
+        receiver.shutdown()
+    since = lambda t: t_total_s if t is None else min(t - t0_unix, t_total_s)  # noqa: E731
+    return report_line(
+        rows=receiver.rows,
+        checksum=None if receiver.checksum is None else receiver.checksum.hex(),
+        t_total_s=t_total_s, peak_rss_bytes=peak_rss_bytes,
+        phases={"first_batch_s": since(first), "last_batch_s": since(last)},
+        extra={
+            "overlap_side": overlap_side, "result_mode": f"stream-{result_mode}", "checksum_s": 0.0,
+            "kernels_source": build["kernels_source"], "receiver": "python", "transport": "flight",
+            "streams": streams, "tasks": tasks,
+        },
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = scenario_parser(PROG, "One scenario in Sail (external server); result: one JSON line.")
     parser.add_argument("--remote", required=True, help="server address, e.g. sc://127.0.0.1:50051")
@@ -145,13 +214,19 @@ def main(argv: list[str] | None = None) -> int:
         "--overlap-side", choices=OVERLAP_SIDES, default="smaller",
         help="indexed side of overlap: smaller (default) or right (always df2)",
     )
-    parser.add_argument(
+    delivery = parser.add_mutually_exclusive_group()
+    delivery.add_argument(
         "--stream", action="store_true",
-        help="receive every row while the tasks compute (with --result-mode count or checksum)",
+        help="receive every row through Spark Connect while the tasks compute (with --result-mode count or checksum)",
+    )
+    delivery.add_argument(
+        "--flight", action="store_true",
+        help="the tasks send every row over Arrow Flight to this runner (with --result-mode count or checksum)",
     )
     args = parse_scenario(parser, argv)
     return main_guard(PROG, lambda: run(
         args.op, args.left, args.right, args.cols, args.remote, args.result_mode, args.overlap_side, args.stream,
+        args.flight,
     ))
 
 

@@ -113,6 +113,29 @@ def test_stream_counts_or_checksums_every_table(op, result_mode, server, parquet
     assert 0 < got["phases"]["first_batch_s"] <= got["phases"]["last_batch_s"] <= got["t_total_s"]
 
 
+@pytest.mark.parametrize("result_mode", ["count", "checksum"])
+@pytest.mark.parametrize("op", OPS)
+def test_flight_delivers_every_row_like_mode_a(op, result_mode, server, parquet_dirs, parquet_expected):
+    """sail_flight_py: every row sent by the tasks over Arrow Flight to the runner's receiver,
+    counted or checksummed on arrival; the same rows and checksum as result mode A."""
+    args = [*scenario_args(op, *parquet_dirs), "--remote", server.url, "--result-mode", result_mode, "--flight"]
+    got = report(run_runner(args))
+    assert set(got) == PROTOCOL_KEYS
+    rows, checksum = expected_report(op, parquet_expected[op])
+    assert got["rows"] == rows
+    assert got["checksum"] == (checksum if result_mode == "checksum" else None)
+    extra = got["extra"]
+    assert extra["result_mode"] == f"stream-{result_mode}" and extra["receiver"] == "python"
+    assert extra["transport"] == "flight" and extra["streams"] >= 1
+    assert 0 < got["phases"]["first_batch_s"] <= got["phases"]["last_batch_s"] <= got["t_total_s"]
+
+
+def test_flight_and_stream_exclude_each_other(server, parquet_dirs):
+    r = run_runner([*scenario_args("overlap", *parquet_dirs), "--remote", server.url, "--result-mode", "count",
+                    "--stream", "--flight"])
+    assert r.returncode != 0
+
+
 def test_overlap_side_right_gives_the_same_result(server, parquet_dirs, parquet_expected):
     args = [*scenario_args("overlap", *parquet_dirs), "--remote", server.url, "--result-mode", "checksum"]
     got = report(run_runner([*args, "--overlap-side", "right"]))

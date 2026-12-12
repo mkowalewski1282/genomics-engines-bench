@@ -59,9 +59,9 @@ def series(data_root, tmp_path_factory):
 def test_every_planned_run_is_recorded(series):
     summary, df = series
     # reference: 5 scenarios (the overlap/1-2 control is among them); blocks: polars-bio, the
-    # five Ballista variants and the three Sail variants at P = 1 and 2, each with 2 control
+    # five Ballista variants and the four Sail variants at P = 1 and 2, each with 2 control
     # runs, a warm-up of the 5 scenarios (validating the checksum) and 5 measured runs
-    assert df.height == 5 + 18 * (2 + 5 + 5)
+    assert df.height == 5 + 20 * (2 + 5 + 5)
     assert summary.rows == df.height and not summary.failures
 
 
@@ -83,7 +83,7 @@ def test_rows_record_parallelism_cpus_and_smt(series):
         ("ballista_right", 1), ("ballista_right", 2), ("ballista_flight_py", 1),
         ("ballista_flight_py", 2), ("ballista_flight_rs", 1), ("ballista_flight_rs", 2),
         ("sail", 1), ("sail", 2), ("sail_right", 1), ("sail_right", 2),
-        ("sail_stream_py", 1), ("sail_stream_py", 2),
+        ("sail_stream_py", 1), ("sail_stream_py", 2), ("sail_flight_py", 1), ("sail_flight_py", 2),
     }
     for row in df.iter_rows(named=True):
         if row["variant"] == CONTROL_VARIANT:
@@ -183,7 +183,7 @@ def test_sail_reports_workers_tasks_and_side(series):
     task returns one row; sail_right indexes df2 in overlap."""
     _, df = series
     sail = df.filter(pl.col("variant").str.starts_with("sail") & ~pl.col("is_control"))
-    assert set(sail["variant"]) == {"sail", "sail_right", "sail_stream_py"}
+    assert set(sail["variant"]) == {"sail", "sail_right", "sail_stream_py", "sail_flight_py"}
     for row in sail.iter_rows(named=True):
         extra = json.loads(row["extra"])
         assert extra["sail_workers"] == row["parallelism"], row
@@ -220,11 +220,20 @@ def test_result_mode_a_keeps_the_result_with_the_engine(series):
     modes = {
         (variant, json.loads(e)["result_mode"]) for variant, e in zip(measured["variant"], measured["extra"])
     }
-    stream = {"ballista_flight_py", "ballista_flight_rs", "sail_stream_py"}
+    stream = {"ballista_flight_py", "ballista_flight_rs", "sail_stream_py", "sail_flight_py"}
     assert {mode for variant, mode in modes if variant in stream} == {"stream-count"}
     assert {mode for variant, mode in modes if variant not in stream} == {"count"}
     receivers = {
         (variant, json.loads(e)["receiver"]) for variant, e in zip(measured["variant"], measured["extra"])
         if variant in stream
     }
-    assert receivers == {("ballista_flight_py", "python"), ("ballista_flight_rs", "rust"), ("sail_stream_py", "python")}
+    assert receivers == {
+        ("ballista_flight_py", "python"), ("ballista_flight_rs", "rust"), ("sail_stream_py", "python"),
+        ("sail_flight_py", "python"),
+    }
+    # Sail's own path (its driver and Spark Connect) against the kernels' Flight transport.
+    transports = {
+        (variant, json.loads(e)["transport"]) for variant, e in zip(measured["variant"], measured["extra"])
+        if variant.startswith("sail_") and variant in stream
+    }
+    assert transports == {("sail_stream_py", "spark_connect"), ("sail_flight_py", "flight")}

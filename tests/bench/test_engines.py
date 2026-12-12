@@ -255,10 +255,11 @@ def _arg(argv, flag):
     return argv[argv.index(flag) + 1]
 
 
-@pytest.mark.parametrize("variant, side, stream", [
-    ("sail", "smaller", False), ("sail_right", "right", False), ("sail_stream_py", "smaller", True),
+@pytest.mark.parametrize("variant, side, transport", [
+    ("sail", "smaller", None), ("sail_right", "right", None), ("sail_stream_py", "smaller", "spark_connect"),
+    ("sail_flight_py", "smaller", "flight"),
 ])
-def test_sail_variants_route_to_sail_engine(variant, side, stream, laptop, tmp_path):
+def test_sail_variants_route_to_sail_engine(variant, side, transport, laptop, tmp_path):
     """The sail variants run the Sail engine with result modes; the indexed side of overlap and
     the delivery are arguments of the client runner, not environment variables."""
     e = engine(variant, 2, laptop, tmp_path)
@@ -267,7 +268,9 @@ def test_sail_variants_route_to_sail_engine(variant, side, stream, laptop, tmp_p
     cmd = e.command(Scenario("overlap", "1-2"), "checksum")
     assert cmd.argv[cmd.argv.index("-m") + 1] == "bench.runners.sail_runner"
     assert _arg(cmd.argv, "--result-mode") == "checksum" and _arg(cmd.argv, "--overlap-side") == side
-    assert ("--stream" in cmd.argv) == stream
+    stream = transport is not None
+    assert ("--stream" in cmd.argv) == (transport == "spark_connect")
+    assert ("--flight" in cmd.argv) == (transport == "flight")
     assert not any(k.startswith(("BIO_", "POLARS_")) for k in cmd.env)
     receiver = PYTHON_RECEIVER_ENV if stream else {}
     assert e.env_record() == {**sail_env(2), **receiver}
@@ -598,9 +601,11 @@ def test_sail_server_gets_only_the_sail_variables(laptop, tmp_path, monkeypatch)
 
     monkeypatch.setattr(engines.subprocess, "Popen", popen)
     monkeypatch.setattr(engines, "wait_for_port", lambda *args, **kwargs: None)
-    for variant in ("sail", "sail_stream_py"):
+    for variant in ("sail", "sail_stream_py", "sail_flight_py"):
         engine(variant, 2, laptop, tmp_path).start()
-    sail, stream = started
+    sail, stream, flight = started
+    assert {k: v for k, v in flight.items() if k.startswith("SAIL_")} == sail_env(2)
+    assert not set(PYTHON_RECEIVER_ENV) & set(flight)
     assert {k: v for k, v in sail.items() if k.startswith("SAIL_")} == sail_env(2)
     assert {k: v for k, v in stream.items() if k.startswith("SAIL_")} == sail_env(2)
     assert not set(PYTHON_RECEIVER_ENV) & set(stream)
@@ -639,9 +644,13 @@ def test_variant_env_reaches_cluster_and_client(variant, variable, value, laptop
     assert plain.env[variable] != value and plain.env_record()[variable] == plain.env[variable]
 
 
-def test_index_dir_is_shared_and_removed_on_stop(laptop, tmp_path, monkeypatch):
-    """BIO_INDEX_DIR: one directory for the scheduler, the executors and the client, inside
-    the block's temporary directory, removed with it when the engine stops."""
+def test_index_dir_is_shared_on_tmpfs_and_removed_on_stop(laptop, tmp_path, monkeypatch):
+    """BIO_INDEX_DIR: one directory for the scheduler, the executors and the client, on the
+    tmpfs (INDEX_TMPFS, /dev/shm): an index file there never goes to disk. Removed when the
+    engine stops."""
+    shm = tmp_path / "shm"
+    shm.mkdir()
+    monkeypatch.setattr(engines, "INDEX_TMPFS", shm)
     spawned = _fake_cluster(monkeypatch)
     ballista = engine("ballista", 2, laptop, tmp_path)
     ballista.start()
@@ -650,12 +659,28 @@ def test_index_dir_is_shared_and_removed_on_stop(laptop, tmp_path, monkeypatch):
         assert len(dirs) == 1
         index_dir = Path(dirs.pop())
         assert ballista.command(Scenario("merge", "1")).env["BIO_INDEX_DIR"] == str(index_dir)
-        assert index_dir.parent == ballista.shuffle_dirs()[0].parent
+        assert index_dir.parent.parent == shm
+        assert index_dir.parent.name.startswith(engines.INDEX_DIR_PREFIX)
         index_dir.mkdir()
         (index_dir / "index.arrow").write_bytes(b"x")
     finally:
         ballista.stop()
-    assert not index_dir.exists()
+    assert not index_dir.exists() and list(shm.iterdir()) == []
+
+
+def test_index_dir_without_tmpfs_is_in_the_block_directory(laptop, tmp_path, monkeypatch):
+    """A system without /dev/shm (macOS): the index directory lies in the block's temporary
+    directory, next to the executors' work directories."""
+    monkeypatch.setattr(engines, "INDEX_TMPFS", tmp_path / "no-shm")
+    spawned = _fake_cluster(monkeypatch)
+    ballista = engine("ballista", 2, laptop, tmp_path)
+    ballista.start()
+    try:
+        index_dir = Path({p.env["BIO_INDEX_DIR"] for p in spawned}.pop())
+        assert index_dir.parent == ballista.shuffle_dirs()[0].parent
+    finally:
+        ballista.stop()
+    assert not index_dir.parent.exists()
 
 
 @pytest.mark.parametrize("variant", ["polars_bio", "ballista"])

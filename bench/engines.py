@@ -33,7 +33,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from bench import logscan
-from bench.config import SAIL_VARIANTS, VARIANT_DELIVERY, VARIANT_ENV, Scenario
+from bench.config import SAIL_TRANSPORT, SAIL_VARIANTS, VARIANT_DELIVERY, VARIANT_ENV, Scenario
 from bench.cpus import CpuLayout, control_cpus, cpus_for
 from bench.data.datasets import resolve
 from bench.procutil import EngineError, check_alive, free_port, wait_for_port
@@ -47,6 +47,14 @@ REPO = Path(__file__).resolve().parent.parent
 #: overlap 7-8 at P = 8: memory guard, swap); with these settings a pyarrow Flight server fed
 #: at the same rate peaked at 0.5-0.85 GB instead of 1.6 GB, at the same throughput.
 PYTHON_RECEIVER_ENV = {"ARROW_DEFAULT_MEMORY_POOL": "system", "MALLOC_ARENA_MAX": "2"}
+#: Where Ballista's index directory (BIO_INDEX_DIR) lives: a tmpfs, so an index file never goes
+#: to disk. On ext4 the index file of nearest 7-8 (797 MB, more than the kernel lets wait for
+#: writeback) was throttled to the speed of the disk: 3-13 s of a 5-15 s query, for a file
+#: removed right after the query (diagnosis of 2026-12-11). Without it (macOS) the directory
+#: lies in the block's temporary directory.
+INDEX_TMPFS = Path("/dev/shm")
+#: Prefix of the index directories on INDEX_TMPFS (the preflight looks for leftovers by it).
+INDEX_DIR_PREFIX = "bench_ballista_index_"
 
 
 def _ballista_submodule() -> Path:
@@ -305,8 +313,9 @@ class BallistaEngine:
     single CPU, cpus[k-1]. BIO_TARGET_PARTITIONS = P (at least 2, see
     BALLISTA_MIN_TARGET_PARTITIONS), BALLISTA_GRPC_MAX_MESSAGE_BYTES and the variant's
     environment (`variant_env`, bench.config.VARIANT_ENV) in all processes and in the client; the
-    client runs on `system`. BIO_INDEX_DIR: one directory inside the block's temporary directory
-    for all processes and the client (the index file of mode shared), removed with it on stop."""
+    client runs on `system`. BIO_INDEX_DIR: one directory for all processes and the client (the
+    index file of mode shared), on the tmpfs INDEX_TMPFS (otherwise inside the block's temporary
+    directory), removed on stop."""
 
     supports_result_modes = True
 
@@ -333,6 +342,7 @@ class BallistaEngine:
         self.work_dirs: dict[str, Path] = {}
         self.port: int | None = None
         self._tmp: Path | None = None
+        self._index_tmp: Path | None = None
 
     def env_record(self) -> dict[str, str]:
         keys = ("BIO_TARGET_PARTITIONS", "BALLISTA_GRPC_MAX_MESSAGE_BYTES", *self.variant_env)
@@ -355,7 +365,11 @@ class BallistaEngine:
     def _start_once(self) -> None:
         self.log_dir.mkdir(parents=True, exist_ok=True)
         self._tmp = Path(tempfile.mkdtemp(prefix="bench_ballista_"))
-        self.env["BIO_INDEX_DIR"] = str(self._tmp / "index")
+        if INDEX_TMPFS.is_dir():
+            self._index_tmp = Path(tempfile.mkdtemp(prefix=INDEX_DIR_PREFIX, dir=INDEX_TMPFS))
+            self.env["BIO_INDEX_DIR"] = str(self._index_tmp / "index")
+        else:
+            self.env["BIO_INDEX_DIR"] = str(self._tmp / "index")
         self.port = free_port()
         try:
             self._spawn("scheduler", self.system, ["scheduler", "--port", str(self.port)])
@@ -415,6 +429,9 @@ class BallistaEngine:
         if self._tmp is not None:
             shutil.rmtree(self._tmp, ignore_errors=True)
             self._tmp = None
+        if self._index_tmp is not None:
+            shutil.rmtree(self._index_tmp, ignore_errors=True)
+            self._index_tmp = None
 
     def restart(self, grace_s: float = BALLISTA_STOP_GRACE_S) -> None:
         self.stop(grace_s)
@@ -485,16 +502,19 @@ class SailEngine:
     `overlap_side`: the indexed side of overlap, chosen by the client (`smaller` - the input with
     fewer rows, `right` - always df2; SAIL_VARIANTS). `delivery`: None - result mode A (one row
     per task); "python" - every row of the result streamed to the runner, which counts it or
-    checksums it as it arrives (VARIANT_DELIVERY)."""
+    checksums it as it arrives (VARIANT_DELIVERY), through Spark Connect or over Arrow Flight
+    (`transport`, SAIL_TRANSPORT)."""
 
     supports_result_modes = True
 
     def __init__(self, parallelism: int, cpus, *, system, data_root: Path, log_dir: Path,
-                 overlap_side: str = "smaller", delivery: str | None = None):
+                 overlap_side: str = "smaller", delivery: str | None = None, transport: str | None = None):
         self.cpus, self.system = tuple(cpus), tuple(system)
         _require_cpus(parallelism, self.cpus)
         self.parallelism, self.data_root, self.log_dir = parallelism, data_root, log_dir
-        self.overlap_side, self.delivery = overlap_side, delivery
+        self.overlap_side, self.delivery, self.transport = overlap_side, delivery, transport
+        if (delivery is None) != (transport is None):
+            raise ValueError(f"a Sail delivery needs its transport: delivery={delivery!r}, transport={transport!r}")
         self.proc: subprocess.Popen | None = None
         self.port: int | None = None
 
@@ -564,7 +584,7 @@ class SailEngine:
                 raise ValueError(
                     f"delivery {self.delivery}: mode stream takes the count or checksum of result mode A, not {result_mode!r}"
                 )
-            args.append("--stream")
+            args.append("--flight" if self.transport == "flight" else "--stream")
         receiver = PYTHON_RECEIVER_ENV if self.delivery == "python" else {}
         return _python("bench.runners.sail_runner", self.system, args, receiver)
 
@@ -609,5 +629,6 @@ def make_engine(variant: str, parallelism: int, *, layout: CpuLayout, data_root:
         return SailEngine(
             parallelism, cpus_for(layout, parallelism), system=layout.system, data_root=data_root,
             log_dir=log_dir, overlap_side=SAIL_VARIANTS[variant], delivery=VARIANT_DELIVERY.get(variant),
+            transport=SAIL_TRANSPORT.get(variant),
         )
     raise ValueError(f"unknown variant {variant!r}")

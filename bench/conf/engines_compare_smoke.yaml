@@ -10,7 +10,7 @@ scenarios:
   - {op: overlap, pair: "1-2"}
   - {op: nearest, pair: "3-7"}
   - {op: merge, dataset: 5}
-variants: [polars_bio, ballista, sail, sail_right, ballista_flight_py, ballista_flight_rs, sail_stream_py]
+variants: [polars_bio, ballista, sail, sail_right, ballista_flight_py, ballista_flight_rs, sail_stream_py, sail_flight_py]
 parallelism: [1, 4]
 repeats: 1
 warmup: 1
