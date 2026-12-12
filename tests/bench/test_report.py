@@ -141,9 +141,10 @@ def test_series_without_pss_columns_loads_with_them_empty(tmp_path):
 
 def test_summary_has_medians_of_peak_memory_of_valid_runs():
     mib = 2**20
-    rows = [row(rep=i + 1, peak_rss_sum=r * mib, peak_pss_sum=p * mib)
+    rows = [row(rep=i + 1, peak_rss_sum=r * mib, peak_pss_sum=p * mib, pss_samples=4)
             for i, (r, p) in enumerate([(100, 50), (300, 70), (200, 60)])]
-    rows.append(row(valid=False, invalid_reason="swap: pswpout +1", peak_rss_sum=9000 * mib, peak_pss_sum=9000 * mib))
+    rows.append(row(valid=False, invalid_reason="swap: pswpout +1", peak_rss_sum=9000 * mib, peak_pss_sum=9000 * mib,
+                    pss_samples=4))
     c = report.summarize(frame(rows)).row(0, named=True)
     assert (c["peak_rss_sum_mib"], c["peak_pss_sum_mib"]) == (200.0, 60.0)
 
@@ -163,3 +164,15 @@ def test_series_without_the_shmem_column_loads_with_it_empty(tmp_path):
     df = report.load_runs(tmp_path)
     assert df.schema == pl.Schema(SCHEMA)
     assert df["peak_pss_sum"].to_list() == [5] and df["peak_pss_shmem_sum"].to_list() == [None]
+
+
+def test_pss_median_uses_only_runs_long_enough_to_be_sampled():
+    """A run shorter than a few sampling intervals has one PSS sample, taken as the runner starts
+    (an empty process): its PSS says nothing of the run, so the median leaves it out."""
+    mib = 2**20
+    rows = [row(rep=1, peak_pss_sum=900 * mib, pss_samples=5),
+            row(rep=2, peak_pss_sum=1 * mib, pss_samples=1),
+            row(rep=3, peak_pss_sum=1100 * mib, pss_samples=report.MIN_PSS_SAMPLES)]
+    assert report.summarize(frame(rows)).row(0, named=True)["peak_pss_sum_mib"] == 1000.0
+    short = [row(rep=i + 1, peak_pss_sum=1 * mib, pss_samples=1) for i in range(3)]
+    assert report.summarize(frame(short)).row(0, named=True)["peak_pss_sum_mib"] is None

@@ -494,8 +494,10 @@ PSS once.
 - `speedup vs polars-bio P=1`: the single-threaded polars-bio median divided by this row's median.
   Below 1.00 means slower than one polars-bio thread.
 - `peak RSS sum`, `peak PSS sum`: medians over the valid runs of `peak_rss_sum` and
-  `peak_pss_sum` in MiB (see [How to read the memory numbers](#how-to-read-the-memory-numbers));
-  `-` for series measured before PSS was sampled.
+  `peak_pss_sum` in MiB (see [How to read the memory numbers](#how-to-read-the-memory-numbers)).
+  The PSS median takes only runs with at least 3 samples (1 s or longer): a shorter run has only
+  the sample taken as its runner starts. `-` for short runs and for series measured before PSS
+  was sampled.
 - `note`: filled only when a point has no valid run: the most common invalid reason, for example
   `skipped: P exceeds available CPUs`, `control drift 12%` or a checksum mismatch.
 

@@ -35,6 +35,10 @@ VARIANT_STYLE = {
 VARIANT_ORDER = list(VARIANT_STYLE)
 #: Columns of the sampled PSS (orchestrator.PssSampler), added on 2026-12-11 (the shared-memory
 #: part a little later): a series without some of them loads with them null.
+#: The PSS median of a cell takes only runs with at least this many samples (at least 1 s at the
+#: orchestrator's 0.5 s interval): the first sample is taken as the runner starts, so a shorter
+#: run's PSS is that of a process that has not done anything yet.
+MIN_PSS_SAMPLES = 3
 PSS_COLUMNS = ["peak_pss", "peak_pss_sum", "peak_pss_anon_sum", "peak_pss_file_sum", "peak_pss_shmem_sum",
                "base_pss", "pss_samples"]
 SURFACE, INK, INK_MUTED, GRID = "#fcfcfb", "#0b0b0b", "#52514e", "#e4e3df"
@@ -69,7 +73,8 @@ def load_runs(series_dir: Path) -> pl.DataFrame:
 def summarize(runs: pl.DataFrame) -> pl.DataFrame:
     """Medians of the valid measured runs per cell (op, pair, variant, P): time, and the peak
     memory of the run - the sum of the processes' peak RSS and the peak sum of their sampled PSS,
-    in MiB (README, How to read the memory numbers)."""
+    in MiB (README, How to read the memory numbers); the PSS median only over runs long enough to
+    be sampled (MIN_PSS_SAMPLES)."""
     measured = runs.filter(~pl.col("is_warmup") & ~pl.col("is_control") & ~pl.col("is_reference"))
     keys = ["op", "pair", "variant", "parallelism"]
     valid_t = pl.col("t_total_s").filter(pl.col("valid"))
@@ -87,7 +92,8 @@ def summarize(runs: pl.DataFrame) -> pl.DataFrame:
             valid_t.min().alias("min_s"),
             valid_t.max().alias("max_s"),
             (pl.col("peak_rss_sum").filter(pl.col("valid")).median() / 2**20).alias("peak_rss_sum_mib"),
-            (pl.col("peak_pss_sum").filter(pl.col("valid")).median() / 2**20).alias("peak_pss_sum_mib"),
+            (pl.col("peak_pss_sum").filter(pl.col("valid") & (pl.col("pss_samples") >= MIN_PSS_SAMPLES)).median()
+             / 2**20).alias("peak_pss_sum_mib"),
         )
         .join(reasons, on=keys, how="left")
         .with_columns(
