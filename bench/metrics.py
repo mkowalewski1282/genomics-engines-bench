@@ -1,7 +1,7 @@
 """System metrics from /proc: a process's peak memory (VmHWM) and resetting it (clear_refs),
 its proportional set size (PSS, smaps_rollup), the members of a process group, CPU pinning,
-available memory (MemAvailable), used swap, swap-outs and swap-ins (pswpout, pswpin), and a
-directory's size (Ballista's shuffle volume).
+available memory (MemAvailable), file data waiting for the disk (Dirty + Writeback), used swap,
+swap-outs and swap-ins (pswpout, pswpin), and a directory's size (Ballista's shuffle volume).
 
 Every function takes the `proc` directory — tests pass fixture files."""
 
@@ -86,6 +86,13 @@ def cpus_allowed(pid: int | str = "self", proc: Path = PROC) -> str:
 
 def mem_available(proc: Path = PROC) -> int:
     return _kib_field(proc / "meminfo", "MemAvailable")
+
+
+def dirty_writeback(proc: Path = PROC) -> int:
+    """Bytes of written file data not yet on the disk: `Dirty` (waiting) + `Writeback` (being
+    written) from /proc/meminfo. They are in memory, but in no process's RSS or PSS."""
+    meminfo = proc / "meminfo"
+    return _kib_field(meminfo, "Dirty") + _kib_field(meminfo, "Writeback")
 
 
 def swap_used(proc: Path = PROC) -> int:

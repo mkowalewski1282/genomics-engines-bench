@@ -34,7 +34,7 @@ from importlib.metadata import version
 from pathlib import Path
 from typing import Callable
 
-from bench import metrics, preflight as preflight_checks
+from bench import metrics, parquet_out, preflight as preflight_checks
 from bench.config import (
     Block, ConfigError, Scenario, SeriesConfig, blocks, check_data, load, round_order,
 )
@@ -74,7 +74,8 @@ _METRIC_KEYS = (
     "valid", "invalid_reason", "rows", "checksum", "t_total_s", "wall_s", "phases", "extra",
     "peak_rss", "peak_rss_sum", "base_rss", "peak_pss", "peak_pss_sum", "peak_pss_anon_sum",
     "peak_pss_file_sum", "peak_pss_shmem_sum", "base_pss", "pss_samples", "shuffle_bytes", "broadcast_bytes",
-    "pswpout_delta", "pswpin_delta",
+    "pswpout_delta", "pswpin_delta", "sync_s", "output_files", "output_bytes", "output_schema",
+    "peak_dirty_writeback", "base_dirty_writeback",
 )
 
 
@@ -92,6 +93,7 @@ class Probe:
     pss: Callable[[int], dict[str, int]] = metrics.pss
     group_pids: Callable[[int], list[int]] = metrics.group_pids
     swap_used: Callable[[], int] = metrics.swap_used
+    dirty_writeback: Callable[[], int] = metrics.dirty_writeback
 
 
 @dataclass
@@ -163,6 +165,16 @@ class PssSampler:
         self.samples = 0
         self.peak: dict[str, int] = {}
         self.peak_sum = self.peak_anon = self.peak_file = self.peak_shmem = 0
+        #: Dirty + Writeback of the system (file data waiting for the disk, in no process's PSS):
+        #: before the run and its largest value in a sample.
+        self.base_dirty: int | None = None
+        self.peak_dirty: int | None = None
+
+    def _dirty(self) -> int | None:
+        try:
+            return self.probe.dirty_writeback()
+        except (OSError, KeyError, ValueError):
+            return None
 
     def _read(self, pid: int) -> dict[str, int] | None:
         try:
@@ -171,11 +183,15 @@ class PssSampler:
             return None
 
     def base(self) -> dict[str, int]:
-        """PSS of the engine processes before the run (as base_rss)."""
+        """PSS of the engine processes before the run (as base_rss); also Dirty + Writeback."""
+        self.base_dirty = self._dirty()
         values = {name: self._read(pid) for name, pid in self.pids.items()}
         return {name: v["pss"] for name, v in values.items() if v is not None}
 
     def sample(self, runner_pgrp: int) -> None:
+        dirty = self._dirty()
+        if dirty is not None:
+            self.peak_dirty = dirty if self.peak_dirty is None else max(self.peak_dirty, dirty)
         try:
             runner = self.probe.group_pids(runner_pgrp)
         except OSError:
@@ -201,10 +217,12 @@ class PssSampler:
         self.peak_shmem = max(self.peak_shmem, shmem)
 
     def measured(self) -> dict:
+        dirty = {"peak_dirty_writeback": self.peak_dirty, "base_dirty_writeback": self.base_dirty}
         if not self.samples:
             return {"peak_pss": None, "peak_pss_sum": None, "peak_pss_anon_sum": None,
-                    "peak_pss_file_sum": None, "peak_pss_shmem_sum": None, "pss_samples": 0}
+                    "peak_pss_file_sum": None, "peak_pss_shmem_sum": None, "pss_samples": 0, **dirty}
         return {
+            **dirty,
             "peak_pss": json.dumps(self.peak),
             "peak_pss_sum": self.peak_sum,
             "peak_pss_anon_sum": self.peak_anon,
@@ -392,6 +410,9 @@ class _Series:
         self.directory, self.scratch, self.writer, self.out, self.summary = directory, scratch, writer, out, summary
         self.env_records: dict[str, dict[str, str]] = {}
         self.failed_logs = 0
+        #: The write Parquet variants' runs: `<output_dir>/<series>-<time>/run-NNNNN` (measure).
+        self.output_root = cfg.output_dir / f"{cfg.series}-{directory.name}"
+        self.parquet_runs = 0
         self.git_commit = git_commit()
         self.versions = json.dumps(engine_versions(
             profile, ballista=uses_ballista(cfg.variants), sail=preflight_checks.uses_sail(cfg.variants),
@@ -484,7 +505,28 @@ class _Series:
                 label: str, result_mode: str = "full") -> tuple[dict, bool]:
         """One run with metrics, the runner asked for `result_mode` (an engine without result
         mode A gets `full`). The second element: whether the engine must be restarted (the
-        runner was killed or an engine process died)."""
+        runner was killed or an engine process died).
+
+        A write Parquet variant (`engine.writes_parquet`) writes into a directory of its own for
+        every run, `<output_dir>/<series>-<time>/run-NNNNN`, never reused (a task of a killed job
+        that still writes cannot add files to a later run), and removed after the run - also
+        after a killed one."""
+        if not getattr(engine, "writes_parquet", False):
+            return self._measure(engine, scenario, expected, label, result_mode, None)
+        self.parquet_runs += 1
+        run_dir = self.output_root / f"run-{self.parquet_runs:05d}"
+        run_dir.mkdir(parents=True)
+        try:
+            return self._measure(engine, scenario, expected, label, result_mode, run_dir)
+        finally:
+            shutil.rmtree(run_dir, ignore_errors=True)
+
+    def _measure(self, engine, scenario: Scenario, expected: Expected | None, label: str,
+                 result_mode: str, parquet_dir: Path | None) -> tuple[dict, bool]:
+        """`measure`; with `parquet_dir` (a write Parquet variant): after the run the files'
+        footers give the rows (they must equal the runner's), their number, bytes and schema, and
+        a validating run (`checksum`) takes its checksum from the files read back; a file that
+        cannot be read (no footer) makes the run invalid."""
         result_mode = _engine_mode(engine, result_mode)
         # WSL2: memory freed by the previous run returns to the host after ~2 s, so runs started
         # at different intervals alternately hit warm and cold pages. The pause gives every run
@@ -505,8 +547,10 @@ class _Series:
         shuffle_before = sum(self.probe.dir_size(d) for d in dirs)
         swap_before, swap_in_before = self.probe.pswpout(), self.probe.pswpin()
         mark = engine.log_mark()
+        command = (engine.command(scenario, result_mode) if parquet_dir is None
+                   else engine.command(scenario, result_mode, parquet_dir=parquet_dir))
         outcome = execute(
-            engine.command(scenario, result_mode), timeout_s=self.cfg.timeout_s,
+            command, timeout_s=self.cfg.timeout_s,
             mem_floor=self.mem_floor, probe=self.probe, scratch=self.scratch, dead=engine.dead,
             sample=sampler.sample,
         )
@@ -515,14 +559,29 @@ class _Series:
         report = report_error = None
         if outcome.killed is None and outcome.returncode == 0:
             try:
-                report = parse_report(outcome.stdout, result_mode)
+                # The runner of a write Parquet variant reports no checksum (the files carry it).
+                report = parse_report(outcome.stdout, "count" if parquet_dir is not None else result_mode)
             except ValueError as e:
                 report_error = str(e)
+        output: dict = {}
+        file_reason = None
+        if parquet_dir is not None and report is not None:
+            try:
+                stats = parquet_out.footer_stats(parquet_dir)
+                output = {"output_files": stats.files, "output_bytes": stats.bytes, "output_schema": stats.schema}
+                if stats.rows != report["rows"]:
+                    file_reason = f"rows in Parquet files {stats.rows} ≠ runner rows {report['rows']}"
+                elif result_mode == "checksum":
+                    report["checksum"] = parquet_out.file_checksum(scenario.op, parquet_dir)
+            except Exception as e:  # noqa: BLE001 - a file without its footer (a killed engine process)
+                file_reason = f"Parquet files unreadable: {type(e).__name__}: {e}"
         reasons = invalid_reasons(
             returncode=outcome.returncode, killed=outcome.killed, report=report,
             report_error=report_error, expected=expected, pswpout_delta=swap_delta,
             pswpin_delta=swap_in_delta, stderr=outcome.stderr,
         )
+        if file_reason is not None:
+            reasons.append(file_reason)
         if reasons and outcome.stderr.strip():
             self.failed_logs += 1
             path = (self.directory / "logs" / "failed"
@@ -559,6 +618,10 @@ class _Series:
             "broadcast_bytes": broadcast,
             "pswpout_delta": swap_delta,
             "pswpin_delta": swap_in_delta,
+            "sync_s": report["extra"].get("sync_s") if report else None,
+            "output_files": output.get("output_files"),
+            "output_bytes": output.get("output_bytes"),
+            "output_schema": output.get("output_schema"),
         }
         return measured, bool(outcome.killed or dead)
 
@@ -794,6 +857,7 @@ def run_series(
     finally:
         to_parquet(writer.path, summary.parquet)
         shutil.rmtree(scratch, ignore_errors=True)
+        shutil.rmtree(series.output_root, ignore_errors=True)
     return summary
 
 

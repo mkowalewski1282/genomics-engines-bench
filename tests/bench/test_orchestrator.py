@@ -58,6 +58,7 @@ class FakeEngine:
         self.dead_once: Path | None = None
         self.graces: list = []
         self.stop_graces: list = []
+        self.parquet_dirs: list = []
 
     def env_record(self):
         return {"ENGINE": f"{self.variant}-{self.n}"}
@@ -80,10 +81,17 @@ class FakeEngine:
             return ["executor_1"]
         return []
 
-    def command(self, scenario, result_mode="full"):
+    #: As the real engines: only the write Parquet variants take a directory (the test sets it).
+    writes_parquet = False
+
+    def command(self, scenario, result_mode="full", parquet_dir=None):
         self.modes.append((self.variant, scenario.id, result_mode))
         args = self.args_for(self.variant, self.n, scenario)
-        if result_mode != "full":
+        if parquet_dir is not None:
+            assert self.writes_parquet, "a directory for an engine that does not write Parquet"
+            self.parquet_dirs.append(parquet_dir)
+            args = [*args, "--result-mode", "parquet", "--parquet-dir", str(parquet_dir), "--parquet-op", scenario.op]
+        elif result_mode != "full":
             args = [*args, "--result-mode", result_mode]
         return Command([sys.executable, str(FAKE_RUNNER), *args], dict(os.environ), REPO)
 
@@ -1311,3 +1319,130 @@ def test_skipped_runs_have_no_pss(tmp_path):
     skipped = block(df, "ballista").filter(pl.col("scenario_id") == "merge/1")
     assert skipped.height == 1
     assert skipped.select("peak_pss", "peak_pss_sum", "base_pss", "pss_samples").null_count().row(0) == (1, 1, 1, 1)
+
+
+
+# Result mode parquet (the write Parquet variants): the run's directory, the checks of its files,
+# their removal, the Dirty + Writeback samples.
+
+def parquet_setup(tmp_path, args_for, **config_overrides):
+    """A series of polars_bio_parquet at P = 1 on overlap 1-2: the reference reports the checksum
+    of the fake files of 3 rows; the parquet engine's runner gets `args_for(scenario)`."""
+    from tests.bench import fake_parquet
+
+    engines = []
+
+    def args(variant, n, scenario):
+        if variant == "polars_bio_parquet":
+            return args_for(scenario)
+        return ["--rows", "3", "--checksum", fake_parquet.checksum(scenario.op, 3)]
+
+    def customize(engine):
+        engine.writes_parquet = engine.variant == "polars_bio_parquet"
+        engines.append(engine)
+
+    cfg = config(
+        variants=["polars_bio_parquet"], scenarios=[{"op": "overlap", "pair": "1-2"}], result_mode="a",
+        output_dir=str(tmp_path / "bench_output"), **config_overrides,
+    )
+    return cfg, make_factory(args, customize), engines
+
+
+def parquet_rows(summary):
+    import polars as pl
+
+    df = pl.read_parquet(summary.parquet)
+    return df.filter(pl.col("variant") == "polars_bio_parquet").sort("rep")
+
+
+def test_parquet_run_records_files_and_removes_them(tmp_path):
+    cfg, factory, engines = parquet_setup(tmp_path, lambda scenario: ["--rows", "3"])
+    summary = run(tmp_path, cfg, factory=factory)
+    rows = parquet_rows(summary)
+    assert rows["valid"].to_list() == [True, True, True]
+    assert rows["output_files"].to_list() == [2, 2, 2]
+    assert all(b > 0 for b in rows["output_bytes"].to_list())
+    assert rows["output_schema"][0].startswith("chrom_1:BYTE_ARRAY/String/")
+    assert rows["sync_s"].to_list() == [0.125, 0.125, 0.125]
+    dirs = [d for e in engines for d in e.parquet_dirs]
+    assert len(dirs) == 3 and len(set(dirs)) == 3, "every run writes into a directory of its own"
+    assert all(not d.exists() for d in dirs)
+    assert not any((tmp_path / "bench_output").iterdir()), "the series' output directory is removed"
+
+
+def test_validating_parquet_run_checks_the_checksum_of_the_files(tmp_path):
+    """The warm-up reads the files back: the row carries their checksum, that of the reference."""
+    from tests.bench import fake_parquet
+
+    cfg, factory, _ = parquet_setup(tmp_path, lambda scenario: ["--rows", "3"])
+    rows = parquet_rows(run(tmp_path, cfg, factory=factory))
+    warmup = rows.filter(rows["is_warmup"])
+    assert warmup["checksum"].to_list() == [fake_parquet.checksum("overlap", 3)]
+    assert warmup["valid"].to_list() == [True]
+    measured = rows.filter(~rows["is_warmup"])
+    assert measured["checksum"].to_list() == [None, None], "measured runs check only the rows"
+
+
+def test_wrong_rows_in_files_fail_the_warm_up(tmp_path):
+    """Files whose rows differ from the reference (here: shifted values) fail the warm-up's
+    checksum, and the measured runs of the scenario are invalidated with it."""
+    from tests.bench import fake_parquet
+
+    def args(variant, n, scenario):
+        if variant == "polars_bio_parquet":
+            return ["--rows", "3"]
+        return ["--rows", "3", "--checksum", fake_parquet.checksum(scenario.op, 4)]
+
+    def customize(engine):
+        engine.writes_parquet = engine.variant == "polars_bio_parquet"
+
+    cfg = config(variants=["polars_bio_parquet"], scenarios=[{"op": "overlap", "pair": "1-2"}], result_mode="a",
+                 output_dir=str(tmp_path / "bench_output"))
+    rows = parquet_rows(run(tmp_path, cfg, factory=make_factory(args, customize)))
+    warmup = rows.filter(rows["is_warmup"])
+    assert warmup["output_files"].to_list() == [2], "the warm-up wrote and read its files"
+    assert warmup["checksum"].to_list() == [fake_parquet.checksum("overlap", 3)]
+    assert "≠ reference" in warmup["invalid_reason"][0]
+    assert not rows["valid"].any()
+
+
+def test_extra_file_invalidates_run(tmp_path):
+    cfg, factory, _ = parquet_setup(tmp_path, lambda scenario: ["--rows", "3", "--extra-rows", "3"])
+    rows = parquet_rows(run(tmp_path, cfg, factory=factory))
+    measured = rows.filter(~rows["is_warmup"])
+    assert not measured["valid"].any()
+    assert all("rows in Parquet files 6 ≠ runner rows 3" in r for r in measured["invalid_reason"].to_list())
+
+
+def test_unreadable_file_invalidates_run(tmp_path):
+    """A file without its footer (a killed engine process) makes the run invalid, not the series fail."""
+    cfg, factory, _ = parquet_setup(tmp_path, lambda scenario: ["--rows", "3", "--broken"])
+    summary = run(tmp_path, cfg, factory=factory)
+    rows = parquet_rows(summary)
+    assert not rows["valid"].any()
+    assert all("Parquet files unreadable" in r for r in rows["invalid_reason"].to_list())
+    assert not any((tmp_path / "bench_output").iterdir())
+
+
+def test_killed_parquet_run_leaves_no_files(tmp_path):
+    cfg, factory, engines = parquet_setup(
+        tmp_path, lambda scenario: ["--rows", "3", "--sleep", "30"], timeout_s=2, repeats=1, warmup=1,
+    )
+    rows = parquet_rows(run(tmp_path, cfg, factory=factory))
+    assert "timeout" in rows["invalid_reason"][0]
+    dirs = [d for e in engines for d in e.parquet_dirs]
+    assert dirs and all(not d.exists() for d in dirs)
+    assert not any((tmp_path / "bench_output").iterdir())
+
+
+def test_dirty_writeback_peak_is_sampled(tmp_path):
+    """Dirty + Writeback is read before the run and in every sample: with a value that grows by 1
+    at every read, the peak is the base plus the number of samples."""
+    import itertools
+
+    counter = itertools.count(1)
+    cfg, factory, _ = parquet_setup(tmp_path, lambda scenario: ["--rows", "3", "--sleep", "1.2"], repeats=1)
+    rows = parquet_rows(run(tmp_path, cfg, factory=factory, probe=probe(dirty_writeback=lambda: next(counter))))
+    for row in rows.iter_rows(named=True):
+        assert row["pss_samples"] >= 2
+        assert row["peak_dirty_writeback"] - row["base_dirty_writeback"] == row["pss_samples"]
