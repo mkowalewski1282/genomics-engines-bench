@@ -757,3 +757,34 @@ def test_build_configuration_makes_binaries_stale(tmp_path, monkeypatch):
             engines.require_ballista_binaries("debug")
         _set_mtime(path, 500_000)
     engines.require_ballista_binaries("debug")
+
+
+@pytest.mark.parametrize("result_mode", ["count", "checksum"])
+@pytest.mark.parametrize("variant", ["polars_bio_parquet", "ballista_parquet", "sail_parquet"])
+def test_parquet_command_passes_the_directory(variant, result_mode, laptop, tmp_path):
+    """A write Parquet variant writes in its warm-up and its measured runs alike: the runner gets
+    `--result-mode parquet --parquet-dir DIR` whether the orchestrator asks for count or checksum."""
+    e = engine(variant, 2, laptop, tmp_path)
+    e.port = 50123
+    assert e.writes_parquet
+    out = tmp_path / "run"
+    cmd = e.command(Scenario("overlap", "1-2"), result_mode, parquet_dir=out)
+    assert cmd.argv[cmd.argv.index("--result-mode") + 1] == "parquet"
+    assert cmd.argv[cmd.argv.index("--parquet-dir") + 1] == str(out)
+
+
+@pytest.mark.parametrize("variant", ["polars_bio", "ballista", "sail"])
+def test_parquet_dir_refused_by_other_engines(variant, laptop, tmp_path):
+    e = engine(variant, 2, laptop, tmp_path)
+    e.port = 50123
+    assert not e.writes_parquet
+    with pytest.raises(ValueError, match="parquet"):
+        e.command(Scenario("overlap", "1-2"), "count", parquet_dir=tmp_path / "run")
+
+
+@pytest.mark.parametrize("variant", ["polars_bio_parquet", "ballista_parquet", "sail_parquet"])
+def test_parquet_engine_needs_a_directory(variant, laptop, tmp_path):
+    e = engine(variant, 2, laptop, tmp_path)
+    e.port = 50123
+    with pytest.raises(ValueError, match="parquet_dir"):
+        e.command(Scenario("overlap", "1-2"), "count")

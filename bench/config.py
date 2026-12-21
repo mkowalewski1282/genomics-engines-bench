@@ -8,6 +8,7 @@ data is an error, not a silent default."""
 
 from __future__ import annotations
 
+import os
 import random
 import re
 from dataclasses import dataclass
@@ -18,6 +19,8 @@ import yaml
 from bench.data.datasets import resolve
 from bench.ops import OPS, UNARY_OPS
 
+REPO = Path(__file__).resolve().parent.parent
+
 #: Series variants — compared at equal resources P: polars_bio — one process with P threads on
 #: P CPUs; ballista — P executors with 1 slot each, every one on a single CPU; sail — one server
 #: process with P workers of 1 slot each on P CPUs (mapInArrow with the native module of
@@ -25,11 +28,19 @@ from bench.ops import OPS, UNARY_OPS
 #: Ballista engine with a different environment of all its processes and of the client
 #: (VARIANT_ENV). ballista_flight_py, ballista_flight_rs, sail_stream_py and sail_flight_py
 #: deliver the result to the client (VARIANT_DELIVERY). sail_right: sail with overlap indexing df2
-#: (SAIL_VARIANTS).
+#: (SAIL_VARIANTS). polars_bio_parquet, ballista_parquet and sail_parquet write the result to
+#: Parquet files (PARQUET_VARIANTS).
 VARIANTS = (
     "polars_bio", "ballista", "ballista_local", "ballista_right", "ballista_flight_py",
     "ballista_flight_rs", "sail", "sail_right", "sail_stream_py", "sail_flight_py",
+    "polars_bio_parquet", "ballista_parquet", "sail_parquet",
 )
+#: The variants of the endpoint "write Parquet" (result mode parquet): every task of an engine -
+#: and polars-bio through DataFusion - writes its part of the result to its own Parquet file in
+#: the run's output directory (bench/parquet_out.py; genomics-interval-kernels `result_parquet`);
+#: the clock stops when every file is closed, `sync` after it gives the time to the disk. As
+#: `polars_bio`, `ballista` (index shared, overlap indexing the smaller input) and `sail`.
+PARQUET_VARIANTS = frozenset({"polars_bio_parquet", "ballista_parquet", "sail_parquet"})
 #: Environment of the Ballista variants (engines/ballista-genomics, src/dist_options.rs):
 #: `ballista` - the index is built once and shared through a file, overlap indexes the smaller
 #: input; `ballista_local` - every executor builds the index itself; `ballista_right` - overlap
@@ -40,6 +51,7 @@ VARIANT_ENV: dict[str, dict[str, str]] = {
     "ballista_right": {"BIO_INDEX_MODE": "shared", "BIO_OVERLAP_INDEX_SIDE": "right"},
     "ballista_flight_py": {"BIO_INDEX_MODE": "shared", "BIO_OVERLAP_INDEX_SIDE": "smaller"},
     "ballista_flight_rs": {"BIO_INDEX_MODE": "shared", "BIO_OVERLAP_INDEX_SIDE": "smaller"},
+    "ballista_parquet": {"BIO_INDEX_MODE": "shared", "BIO_OVERLAP_INDEX_SIDE": "smaller"},
 }
 #: Ballista variants that deliver every row of the result to the client (result mode stream of
 #: engines/ballista-genomics: the tasks send their batches over Arrow Flight while they compute):
@@ -59,6 +71,7 @@ VARIANT_DELIVERY: dict[str, str] = {
 #: counterpart of ballista_flight_py.
 SAIL_VARIANTS: dict[str, str] = {
     "sail": "smaller", "sail_right": "right", "sail_stream_py": "smaller", "sail_flight_py": "smaller",
+    "sail_parquet": "smaller",
 }
 #: How a delivering Sail variant brings the result to the runner: "spark_connect" - Sail's own
 #: path (the tasks' batches through Sail's driver and Spark Connect; Sail 0.7.3 delivers about 2
@@ -74,7 +87,9 @@ SAIL_TRANSPORT: dict[str, str] = {"sail_stream_py": "spark_connect", "sail_fligh
 #: "deliver to Python" / "deliver to Rust" - every row of the result reaches a client process in
 #: that language, where it is counted (checksummed in the warm-up) and released, not kept;
 #: polars-bio computes in the client's own Python process: its result batches pass through Python
-#: without a copy and are counted and released, so it is both endpoints at once.
+#: without a copy and are counted and released, so it is both endpoints at once;
+#: "write Parquet" - every row of the result is written to Parquet files (PARQUET_VARIANTS); the
+#: clock stops when the files are closed, the program keeps nothing of the result.
 VARIANT_ENDPOINT: dict[str, str] = {
     "polars_bio": "compute, in-process Python",
     "ballista": "compute", "ballista_local": "compute", "ballista_right": "compute",
@@ -82,6 +97,7 @@ VARIANT_ENDPOINT: dict[str, str] = {
     "ballista_flight_py": "deliver to Python", "sail_stream_py": "deliver to Python",
     "sail_flight_py": "deliver to Python",
     "ballista_flight_rs": "deliver to Rust",
+    "polars_bio_parquet": "write Parquet", "ballista_parquet": "write Parquet", "sail_parquet": "write Parquet",
 }
 #: How the runners deliver the result: "a" (result mode A) - the reference and warm-up runs
 #: report the row count and the checksum, the measured and control runs only the row count (the
@@ -97,11 +113,13 @@ DEFAULT_PARALLELISM = (1, 2, 4, 8)
 #: explain: an extra EXPLAIN ANALYZE run of every scenario in Ballista blocks.
 #: settle_s: pause before every run, in seconds (0 = none; the reason is in orchestrator.measure).
 #: result_mode: "a" (see RESULT_MODES).
+#: output_dir: where the write Parquet variants write their result files, one subdirectory per
+#: run, removed after it - outside the repository and not on a tmpfs (/dev/shm is memory).
 DEFAULTS = {
     "repeats": 5, "warmup": 1, "timeout_s": 1200, "control_tolerance": 0.10,
     "control": {"op": "overlap", "pair": "7-0"}, "control_repeats": 10, "explain": False,
     "expected_invalid": [], "settle_s": 0.0, "parallelism": list(DEFAULT_PARALLELISM),
-    "result_mode": "a", "skip": [],
+    "result_mode": "a", "skip": [], "output_dir": "~/bench_output",
 }
 _REQUIRED = ("series", "scenarios", "variants", "seed")
 #: Keys that were renamed — an error naming the new key instead of a generic "unknown keys".
@@ -196,6 +214,7 @@ class SeriesConfig:
     expected_invalid: tuple[ExpectedInvalid, ...]
     result_mode: str = "a"
     skip: tuple[Skip, ...] = ()
+    output_dir: Path = Path("~/bench_output").expanduser()
 
     def skip_reason(self, scenario: Scenario, block: Block) -> str | None:
         """The reason the cell (scenario, block) is not run, or None."""
@@ -385,6 +404,12 @@ def parse(raw) -> SeriesConfig:
             f"variants {flight} deliver the result in mode stream, counted or checksummed by the "
             "receiver: they need result_mode a"
         )
+    parquet = [v for v in variants if v in PARQUET_VARIANTS]
+    if result_mode == "full" and parquet:
+        raise ConfigError(
+            f"variants {parquet} write the result to Parquet files and count its rows (checked "
+            "against the files' footers): they need result_mode a"
+        )
     if result_mode == "a" and raw["warmup"] == 0:
         raise ConfigError(
             "result_mode a needs warmup >= 1: the warm-up runs validate the checksum, the measured runs count rows"
@@ -406,7 +431,21 @@ def parse(raw) -> SeriesConfig:
         expected_invalid=expected_invalid,
         result_mode=result_mode,
         skip=_skip(raw["skip"], scenarios),
+        output_dir=_output_dir(raw["output_dir"]),
     )
+
+
+def _output_dir(value) -> Path:
+    """`output_dir`: absolute (`~` expanded, relative to the working directory), outside the
+    repository (the result files are gigabytes) and not on /dev/shm (a tmpfs is memory)."""
+    if not isinstance(value, str) or not value:
+        raise ConfigError(f"output_dir: expected a path, got {value!r}")
+    path = Path(os.path.abspath(Path(value).expanduser()))
+    if path.is_relative_to(REPO):
+        raise ConfigError(f"output_dir: {path} is inside the repository")
+    if path.is_relative_to(Path("/dev/shm")):
+        raise ConfigError(f"output_dir: {path} is on /dev/shm (memory)")
+    return path
 
 
 def load(path: Path) -> SeriesConfig:

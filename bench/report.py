@@ -31,6 +31,10 @@ VARIANT_STYLE = {
     "sail_right": ("#0f7d8c", "<"),
     "sail_stream_py": ("#7a9a1f", ">"),
     "sail_flight_py": ("#3f8f3f", "*"),
+    # Write Parquet: a darker shade of the engine's colour, a marker of its own.
+    "polars_bio_parquet": ("#1a4f99", "h"),
+    "ballista_parquet": ("#a8471d", "p"),
+    "sail_parquet": ("#0d6b47", "d"),
 }
 VARIANT_ORDER = list(VARIANT_STYLE)
 #: Columns of the sampled PSS (orchestrator.PssSampler), added on 2026-12-11 (the shared-memory

@@ -46,6 +46,7 @@ from pathlib import Path
 
 from bench.checksum import Checksum, format_checksum
 from bench.metrics import peak_rss, reset_peak_rss
+from bench.parquet_out import timed_sync
 from bench.runners.common import (
     add_result_mode, main_guard, parse_scenario, report_line, require_paths, scenario_parser,
 )
@@ -85,10 +86,15 @@ def mode_a_summary(tables) -> tuple[int, int, int]:
 
 
 def run(op: str, left: Path, right: Path | None, cols: tuple[str, str, str], remote: str,
-        result_mode: str, overlap_side: str, stream: bool, flight: bool = False) -> str:
+        result_mode: str, overlap_side: str, stream: bool, flight: bool = False,
+        parquet_dir: Path | None = None) -> str:
     require_paths(left, right)
     if stream and flight:
         raise ValueError("--stream and --flight exclude each other")
+    if result_mode == "parquet":
+        if stream or flight:
+            raise ValueError("--result-mode parquet delivers nothing: no --stream or --flight")
+        return run_parquet(op, left, right, cols, remote, overlap_side, parquet_dir)
     if stream and result_mode not in ("count", "checksum"):
         raise ValueError(f"--stream takes the count or checksum of result mode A, not {result_mode!r}")
     if flight:
@@ -151,6 +157,41 @@ def run(op: str, left: Path, right: Path | None, cols: tuple[str, str, str], rem
     return report_line(
         rows=rows, checksum=hex_checksum, t_total_s=t_total_s, peak_rss_bytes=peak_rss_bytes,
         phases=phases, extra=extra,
+    )
+
+
+def run_parquet(op: str, left: Path, right: Path | None, cols: tuple[str, str, str], remote: str,
+                overlap_side: str, parquet_dir: Path) -> str:
+    """`--result-mode parquet`: every task writes its part of the result to its own Parquet file in
+    `parquet_dir` (the kernels' `ResultParquetExec`) and returns one summary row; the clock stops
+    with the last summary row - every file is closed by then. After the clock: `sync`
+    (`extra.sync_s`); checksum null (the orchestrator reads the files back in validating runs)."""
+    from pyspark.sql import SparkSession
+
+    from sail_genomics import build_query, stream_tables
+
+    build = prepare()
+    spark = SparkSession.builder.remote(remote).create()
+    try:
+        warm_up(spark)
+        reset_peak_rss()
+        t0 = time.perf_counter()
+        df = build_query(spark, op, left, right, cols, result="parquet", overlap_side=overlap_side,
+                         parquet_dir=str(parquet_dir))
+        tables = list(stream_tables(df))
+        t_total_s = time.perf_counter() - t0
+        peak_rss_bytes = peak_rss()
+    finally:
+        spark.stop()
+    sync_s = timed_sync()
+    rows, _, tasks = mode_a_summary(tables)
+    return report_line(
+        rows=rows, checksum=None, t_total_s=t_total_s, peak_rss_bytes=peak_rss_bytes,
+        phases={"first_batch_s": t_total_s},
+        extra={
+            "overlap_side": overlap_side, "result_mode": "parquet", "checksum_s": 0.0,
+            "kernels_source": build["kernels_source"], "tasks": tasks, "sync_s": sync_s,
+        },
     )
 
 
@@ -226,7 +267,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_scenario(parser, argv)
     return main_guard(PROG, lambda: run(
         args.op, args.left, args.right, args.cols, args.remote, args.result_mode, args.overlap_side, args.stream,
-        args.flight,
+        args.flight, args.parquet_dir,
     ))
 
 
