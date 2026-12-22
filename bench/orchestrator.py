@@ -520,6 +520,8 @@ class _Series:
             return self._measure(engine, scenario, expected, label, result_mode, run_dir)
         finally:
             shutil.rmtree(run_dir, ignore_errors=True)
+            # The removal's metadata to the disk now, not during the next run.
+            os.sync()
 
     def _measure(self, engine, scenario: Scenario, expected: Expected | None, label: str,
                  result_mode: str, parquet_dir: Path | None) -> tuple[dict, bool]:
@@ -567,14 +569,14 @@ class _Series:
         file_reason = None
         if parquet_dir is not None and report is not None:
             try:
-                stats = parquet_out.footer_stats(parquet_dir)
-                output = {"output_files": stats.files, "output_bytes": stats.bytes, "output_schema": stats.schema}
-                if stats.rows != report["rows"]:
-                    file_reason = f"rows in Parquet files {stats.rows} ≠ runner rows {report['rows']}"
+                info = parquet_out.inspect(scenario.op, parquet_dir, checksum=result_mode == "checksum")
+                output = {"output_files": info["files"], "output_bytes": info["bytes"], "output_schema": info["schema"]}
+                if info["rows"] != report["rows"]:
+                    file_reason = f"rows in Parquet files {info['rows']} ≠ runner rows {report['rows']}"
                 elif result_mode == "checksum":
-                    report["checksum"] = parquet_out.file_checksum(scenario.op, parquet_dir)
-            except Exception as e:  # noqa: BLE001 - a file without its footer (a killed engine process)
-                file_reason = f"Parquet files unreadable: {type(e).__name__}: {e}"
+                    report["checksum"] = info["checksum"]
+            except ValueError as e:  # a file without its footer (a killed engine process)
+                file_reason = f"Parquet files unreadable: {e}"
         reasons = invalid_reasons(
             returncode=outcome.returncode, killed=outcome.killed, report=report,
             report_error=report_error, expected=expected, pswpout_delta=swap_delta,
@@ -738,6 +740,10 @@ class _Series:
             finally:
                 if killed:
                     engine.stop(grace_s=HARD_STOP_GRACE_S)
+                    # Tasks of a killed job may have written after the run's directory was removed:
+                    # with the engine stopped, its leftovers go too (later runs make new ones).
+                    if getattr(engine, "writes_parquet", False):
+                        shutil.rmtree(self.output_root, ignore_errors=True)
                 else:
                     engine.stop()
         end = controls("end")
@@ -855,9 +861,12 @@ def run_series(
             else:
                 series.run_block_with_retry(block, expected)
     finally:
-        to_parquet(writer.path, summary.parquet)
-        shutil.rmtree(scratch, ignore_errors=True)
+        # The result files first: a series that ended on a full disk must still free it.
         shutil.rmtree(series.output_root, ignore_errors=True)
+        try:
+            to_parquet(writer.path, summary.parquet)
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
     return summary
 
 

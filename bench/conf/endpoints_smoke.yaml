@@ -44,3 +44,8 @@ control_repeats: 1
 settle_s: 3.0
 seed: 20261203
 result_mode: a
+skip:
+  - {variant: polars_bio_parquet, scenario: overlap/7-8, parallelism: 4,
+     reason: "the settings trial of 2026-12-21 swapped in every write at P = 4 (VS Code open); bench/conf/parquet_memory.yaml decides"}
+  - {variant: polars_bio_parquet, scenario: overlap/8-7, parallelism: 4,
+     reason: "as overlap 7-8 (307 M rows); bench/conf/parquet_memory.yaml decides"}

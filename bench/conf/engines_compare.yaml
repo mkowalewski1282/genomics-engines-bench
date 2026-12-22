@@ -40,8 +40,9 @@
 #
 # Runs (bench/orchestrator.py, run_block): a block = 2·10 control runs + 31 scenarios, each on a
 # freshly started engine with its warm-up and 5 rounds one after another = 206 runs; sail_right
-# blocks 2·10 + 6·6 = 56; 24 blocks = 24·206 + 4·56 - P = 8 blocks on a machine without 8 CPUs
-# outside the system core and the cells skipped below. The write Parquet runs add `sync`, the
+# blocks 2·10 + 6·6 = 56; 28 blocks (24 of the other variants, 4 of sail_right) = 24·206 + 4·56 =
+# 5168 runs, fewer the P = 8 blocks on a machine without 8 CPUs outside the system core and the
+# cells skipped below. The write Parquet runs add `sync`, the
 # footer check and the removal of the files, the warm-ups also reading the files back: expect
 # about 9-11 hours (the series of 2026-12-12 with 8 variants took 9.3). A part of it: --variants.
 series: engines_compare

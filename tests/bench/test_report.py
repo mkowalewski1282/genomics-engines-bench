@@ -196,7 +196,8 @@ def test_parquet_variants_are_compared_with_polars_bio_parquet():
 
 def test_disk_time_is_close_time_plus_sync():
     rows = [
-        row(variant="sail_parquet", rep=i + 1, t_total_s=t, sync_s=s_, output_bytes=b, peak_dirty_writeback=d)
+        row(variant="sail_parquet", rep=i + 1, t_total_s=t, sync_s=s_, output_bytes=b, peak_dirty_writeback=d,
+            pss_samples=4)
         for i, (t, s_, b, d) in enumerate([(1.0, 0.5, 2**20, 2**21), (2.0, 1.0, 3 * 2**20, 2**21), (3.0, 0.0, 2**20, 2**22)])
     ]
     c = cell(report.summarize(frame(rows)), "sail_parquet", 1)
@@ -216,3 +217,12 @@ def test_series_without_parquet_columns_still_reports(tmp_path):
     assert df.schema == pl.Schema(SCHEMA)
     c = cell(report.summarize(df), "polars_bio", 1)
     assert c["median_disk_s"] is None and c["output_mib"] is None
+
+
+def test_dirty_writeback_median_uses_only_runs_long_enough_to_be_sampled():
+    """As PSS: a run with one sample (taken as its runner starts) shows the state before it wrote."""
+    rows = [
+        row(variant="sail_parquet", rep=1, t_total_s=0.3, sync_s=0.1, peak_dirty_writeback=0, pss_samples=1),
+        row(variant="sail_parquet", rep=2, t_total_s=2.0, sync_s=0.1, peak_dirty_writeback=3 * 2**20, pss_samples=4),
+    ]
+    assert cell(report.summarize(frame(rows)), "sail_parquet", 1)["peak_dirty_writeback_mib"] == 3.0

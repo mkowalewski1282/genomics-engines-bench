@@ -108,7 +108,8 @@ def summarize(runs: pl.DataFrame) -> pl.DataFrame:
             # size of the result files and the file data waiting for the disk (Dirty + Writeback).
             (pl.col("t_total_s") + pl.col("sync_s")).filter(pl.col("valid")).median().alias("median_disk_s"),
             (pl.col("output_bytes").filter(pl.col("valid")).median() / 2**20).alias("output_mib"),
-            (pl.col("peak_dirty_writeback").filter(pl.col("valid")).median() / 2**20).alias("peak_dirty_writeback_mib"),
+            (pl.col("peak_dirty_writeback").filter(pl.col("valid") & (pl.col("pss_samples") >= MIN_PSS_SAMPLES)).median()
+             / 2**20).alias("peak_dirty_writeback_mib"),
         )
         .join(reasons, on=keys, how="left")
         .with_columns(

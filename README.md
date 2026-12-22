@@ -300,11 +300,12 @@ One difference stays: DataFusion's writer encodes the columns of a file in paral
 (`allow_single_file_parallelism`, its default, which polars-bio's `write_parquet` does not let
 the caller change), within the P CPUs of the run, while a task of Ballista or Sail encodes its
 file on its own thread. The files go to `output_dir` (configuration key, default
-`~/bench_output`; outside the repository, never on a tmpfs): the orchestrator gives every run an
+`~/bench_output`; outside the repository, never on a tmpfs - the preflight checks the mount
+table): the orchestrator gives every run an
 empty directory of its own (`<output_dir>/<series>-<time>/run-NNNNN`), reads the footers after
-the clock (rows - they must equal the runner's -, files, bytes, the Parquet schema; a file without
-a footer makes the run invalid), in the warm-up reads the files back for the checksum, and removes
-the directory, also after a killed run. The preflight refuses an `output_dir` with files left by a
+the clock in a process of its own (rows - they must equal the runner's -, files, bytes, the Parquet
+schema; a file without a footer makes the run invalid; in the warm-up also the checksum of the
+rows read back), and removes the directory, also after a killed run. The preflight refuses an `output_dir` with files left by a
 killed series or with less than `OUTPUT_MIN_FREE_BYTES` free (`bench/preflight.py`), and warns when
 `/mnt/c` (WSL's disk grows there) is short of space. Smoke: `bench/conf/endpoints_smoke.yaml`;
 memory and disk trial: `bench/conf/parquet_memory.yaml`.
@@ -522,9 +523,10 @@ PSS once.
 - `speedup vs polars-bio P=1`: the single-threaded polars-bio median divided by this row's median.
   Below 1.00 means slower than one polars-bio thread. The write Parquet variants are compared with
   `polars_bio_parquet` at P = 1, the others with `polars_bio`.
-- `to disk`, `files`, `Dirty+Writeback` (write Parquet only): medians over the valid runs of
+- `to disk`, `files` (write Parquet only), `Dirty+Writeback`: medians over the valid runs of
   `t_total_s + sync_s` (the time until the files are on the disk), of the size of the result
-  files in MiB, and of the peak of the system's `Dirty + Writeback` in MiB (below).
+  files in MiB, and of the peak of the system's `Dirty + Writeback` in MiB (below; sampled in
+  every run, as PSS, and taken only from runs with at least 3 samples).
 - `peak RSS sum`, `peak PSS sum`: medians over the valid runs of `peak_rss_sum` and
   `peak_pss_sum` in MiB (see [How to read the memory numbers](#how-to-read-the-memory-numbers)).
   The PSS median takes only runs with at least 3 samples (1 s or longer): a shorter run has only
@@ -569,7 +571,8 @@ the scheduler and the executors; Sail: the server) and for the runner.
   measure includes memory that no process maps: the page cache of the input files read and the
   part of an index file in `/dev/shm` not mapped yet use the machine's memory (`MemTotal -
   MemAvailable`) without belonging to a process.
-- **Dirty + Writeback** (`peak_dirty_writeback`, `base_dirty_writeback`; write Parquet): the
+- **Dirty + Writeback** (`peak_dirty_writeback`, `base_dirty_writeback`; every run, it matters
+  for write Parquet): the
   file data written by the programs and not yet on the disk (`Dirty`), or being written
   (`Writeback`), from `/proc/meminfo`, sampled with PSS. It takes memory but belongs to no
   process, so neither RSS nor PSS shows what writing the result costs; Linux holds only a share of

@@ -190,6 +190,28 @@ OUTPUT_MIN_FREE_BYTES = 20 * 2**30
 #: Below this much free space on C: (WSL: the Linux disk is a growing file on C:, and a full C:
 #: stops WSL) a warning is printed.
 WINDOWS_C = Path("/mnt/c")
+#: The mount table: the filesystem of the output directory (no tmpfs - it is memory).
+MOUNTS = Path("/proc/mounts")
+
+
+def _filesystem_type(path: Path) -> str | None:
+    """The type of the filesystem `path` (resolved: symlinks followed) is on, from MOUNTS."""
+    real = Path(os.path.realpath(path))
+    best, kind = -1, None
+    try:
+        lines = MOUNTS.read_text().splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        fields = line.split()
+        if len(fields) < 3:
+            continue
+        mountpoint = Path(fields[1].replace("\\040", " "))
+        if real == mountpoint or mountpoint in real.parents:
+            depth = len(mountpoint.parts)
+            if depth > best:
+                best, kind = depth, fields[2]
+    return kind
 WINDOWS_C_WARN_BYTES = 20 * 2**30
 
 
@@ -199,6 +221,9 @@ def check_output_dir(path: Path) -> None:
     that was killed (they would also take the space of this one) - and have
     OUTPUT_MIN_FREE_BYTES free."""
     path.mkdir(parents=True, exist_ok=True)
+    kind = _filesystem_type(path)
+    if kind in ("tmpfs", "ramfs"):
+        raise ConfigError(f"output_dir {path} is on a {kind} (memory): give a directory on a disk")
     left = sorted(p.name for p in path.iterdir())
     if left:
         raise ConfigError(

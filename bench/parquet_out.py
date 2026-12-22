@@ -8,11 +8,20 @@
   the clock; only the footers, not the data).
 - The checksum of the rows read back from the files (bench/checksum.py), batch by batch.
 - The time of `sync`, which the runners take right after the clock: the time to the disk.
+- `inspect`: the orchestrator's check of a run's files, in a process of its own
+  (`python -m bench.parquet_out OP DIR [--checksum]`), so that the memory of reading hundreds of
+  millions of rows back does not stay in the orchestrator, beside the engines, for the rest of the
+  series.
 """
 
 from __future__ import annotations
 
+import argparse
+import dataclasses
+import json
 import os
+import subprocess
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,6 +36,7 @@ PARQUET_COMPRESSION = "snappy"
 PARQUET_ROW_GROUP_ROWS = 1_048_576
 #: Rows per batch when the files are read back for the checksum: the memory stays bounded.
 READ_BATCH_ROWS = 65_536
+REPO = Path(__file__).resolve().parent.parent
 
 
 @dataclass(frozen=True)
@@ -93,3 +103,34 @@ def timed_sync() -> float:
     t = time.perf_counter()
     os.sync()
     return time.perf_counter() - t
+
+
+def inspect(op: str, directory: Path, *, checksum: bool) -> dict:
+    """The files of a run, read in another process: `{rows, files, bytes, schema, checksum}`
+    (`checksum` None unless asked for). ValueError with the reason when a file cannot be read."""
+    command = [sys.executable, "-m", "bench.parquet_out", op, str(directory), *(["--checksum"] if checksum else [])]
+    result = subprocess.run(command, capture_output=True, text=True, cwd=REPO)
+    if result.returncode != 0:
+        lines = [line for line in result.stderr.splitlines() if line.strip()]
+        raise ValueError(lines[-1] if lines else f"exit code {result.returncode}")
+    return json.loads(result.stdout)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="bench.parquet_out", description=inspect.__doc__)
+    parser.add_argument("op")
+    parser.add_argument("directory", type=Path)
+    parser.add_argument("--checksum", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        info = dataclasses.asdict(footer_stats(args.directory))
+        info["checksum"] = file_checksum(args.op, args.directory) if args.checksum else None
+    except Exception as e:  # noqa: BLE001 - e.g. a file without its footer: reported, the run is invalid
+        print(f"{type(e).__name__}: {e}", file=sys.stderr)
+        return 1
+    print(json.dumps(info))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

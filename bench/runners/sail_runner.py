@@ -181,9 +181,11 @@ def run_parquet(op: str, left: Path, right: Path | None, cols: tuple[str, str, s
         tables = list(stream_tables(df))
         t_total_s = time.perf_counter() - t0
         peak_rss_bytes = peak_rss()
+        # Right after the clock, as the other runners: releasing the session would give the kernel
+        # time to write the files out first.
+        sync_s = timed_sync()
     finally:
         spark.stop()
-    sync_s = timed_sync()
     rows, _, tasks = mode_a_summary(tables)
     return report_line(
         rows=rows, checksum=None, t_total_s=t_total_s, peak_rss_bytes=peak_rss_bytes,

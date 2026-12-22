@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import pyarrow as pa
 import pyarrow.parquet as pq
+import pytest
 
 from bench import parquet_out
 from bench.checksum import Checksum
@@ -62,3 +63,21 @@ def test_settings_are_the_kernels_settings():
 
 def test_timed_sync_returns_seconds():
     assert parquet_out.timed_sync() >= 0
+
+
+def test_inspect_reads_the_files_in_another_process(tmp_path):
+    """The orchestrator reads the result files back in a process of its own: the memory of the
+    read-back does not stay in the orchestrator for the rest of the series."""
+    pq.write_table(table(), tmp_path / "part-a-0.parquet")
+    info = parquet_out.inspect("subtract", tmp_path, checksum=True)
+    expected = Checksum("subtract")
+    expected.update(table())
+    stats = parquet_out.footer_stats(tmp_path)
+    assert info == {"rows": 3, "files": 1, "bytes": stats.bytes, "schema": stats.schema, "checksum": expected.hex()}
+    assert parquet_out.inspect("subtract", tmp_path, checksum=False)["checksum"] is None
+
+
+def test_inspect_fails_on_a_file_without_its_footer(tmp_path):
+    (tmp_path / "part-broken-0.parquet").write_bytes(b"PAR1 no footer")
+    with pytest.raises(ValueError, match="part-broken-0.parquet|Parquet"):
+        parquet_out.inspect("subtract", tmp_path, checksum=False)

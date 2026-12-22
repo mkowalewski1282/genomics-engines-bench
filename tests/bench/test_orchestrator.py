@@ -1446,3 +1446,46 @@ def test_dirty_writeback_peak_is_sampled(tmp_path):
     for row in rows.iter_rows(named=True):
         assert row["pss_samples"] >= 2
         assert row["peak_dirty_writeback"] - row["base_dirty_writeback"] == row["pss_samples"]
+
+
+def test_run_after_a_killed_parquet_run_is_valid(tmp_path):
+    """The killed run's directory is gone; the next scenario writes into a new one and is valid."""
+    from tests.bench import fake_parquet
+
+    engines = []
+
+    def args(variant, n, scenario):
+        if variant == "polars_bio_parquet":
+            return ["--rows", "3", *(["--sleep", "30"] if scenario.op == "overlap" else [])]
+        return ["--rows", "3", "--checksum", fake_parquet.checksum(scenario.op, 3)]
+
+    def customize(engine):
+        engine.writes_parquet = engine.variant == "polars_bio_parquet"
+        engines.append(engine)
+
+    cfg = config(variants=["polars_bio_parquet"], result_mode="a", timeout_s=2, repeats=1,
+                 output_dir=str(tmp_path / "bench_output"))
+    rows = parquet_rows(run(tmp_path, cfg, factory=make_factory(args, customize)))
+    overlap = rows.filter(pl.col("op") == "overlap")
+    merge = rows.filter(pl.col("op") == "merge")
+    assert "timeout" in overlap["invalid_reason"][0]
+    assert merge["valid"].all() and merge.height == 2
+    dirs = [d for e in engines for d in e.parquet_dirs]
+    assert len(dirs) == len(set(dirs)) and all(not d.exists() for d in dirs)
+
+
+def test_interrupted_series_removes_its_output(tmp_path, monkeypatch):
+    """Ctrl-C, SIGTERM or SIGHUP during a write Parquet block: the series' output directory goes."""
+    calls = []
+
+    def settle(seconds):
+        calls.append(seconds)
+        if len(calls) == 6:  # in the block, after its first runs
+            raise KeyboardInterrupt("test")
+
+    monkeypatch.setattr(orch, "_settle", settle)
+    cfg, factory, engines = parquet_setup(tmp_path, lambda scenario: ["--rows", "3"], settle_s=0.01)
+    with pytest.raises(KeyboardInterrupt):
+        run(tmp_path, cfg, factory=factory)
+    assert [d for e in engines for d in e.parquet_dirs], "the block wrote before the interruption"
+    assert not any((tmp_path / "bench_output").iterdir())

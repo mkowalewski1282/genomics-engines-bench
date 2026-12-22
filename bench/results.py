@@ -55,7 +55,8 @@ SCHEMA = {
     "broadcast_bytes": pl.Int64,  # bytes of broadcast payloads (Ballista before index-once; null since)
     "pswpout_delta": pl.Int64,
     "pswpin_delta": pl.Int64,  # recorded, and any swap-in also invalidates the run
-    # The write Parquet variants (bench/parquet_out.py; null for the others):
+    # The write Parquet variants (bench/parquet_out.py; null for the others, except Dirty +
+    # Writeback, sampled in every run):
     "sync_s": pl.Float64,  # time of `sync` right after the clock (extra.sync_s): close time + sync_s = to the disk
     "output_files": pl.Int64,  # result files of the run
     "output_bytes": pl.Int64,  # their bytes

@@ -223,3 +223,16 @@ def test_output_dir_is_checked_only_for_parquet_variants(tmp_path, monkeypatch):
     assert checked == []
     preflight.run(parse({**base, "variants": ["polars_bio_parquet"]}), "debug", small)
     assert checked == [tmp_path / "out"]
+
+
+def test_preflight_refuses_an_output_dir_on_a_tmpfs(tmp_path, monkeypatch):
+    """Any tmpfs, also through a symlink: the files would take memory."""
+    target = tmp_path / "fast"
+    target.mkdir()
+    (tmp_path / "link").symlink_to(target)
+    mounts = tmp_path / "mounts"
+    mounts.write_text(f"/dev/sdd / ext4 rw 0 0\ntmpfs {target} tmpfs rw 0 0\n")
+    monkeypatch.setattr(preflight, "MOUNTS", mounts)
+    with pytest.raises(ConfigError, match="tmpfs"):
+        preflight.check_output_dir(tmp_path / "link" / "bench_output")
+    preflight.check_output_dir(tmp_path / "disk" / "bench_output")
