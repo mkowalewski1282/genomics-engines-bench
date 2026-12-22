@@ -586,6 +586,127 @@ the scheduler and the executors; Sail: the server) and for the runner.
   the free memory as dirty data and then makes the writers wait for the disk, so on a machine with
   more memory held by the engine the writes are held back earlier.
 
+
+### How a run's memory is measured, step by step
+
+1. Before the run (after the pause `settle_s`), for every engine process - Ballista's scheduler and
+   executors, Sail's server; polars-bio has none, it computes in its runner - the orchestrator
+   writes `5` to `/proc/<pid>/clear_refs`: the kernel sets the process's peak (`VmHWM`) to its
+   current RSS. It then reads `VmRSS` (`base_rss`) and `smaps_rollup` (`base_pss`). The engine was
+   started for this scenario and has run its warm-up, so the base includes what the warm-up left
+   behind (memory the allocators keep for reuse).
+2. The runner (`bench_client`, the Python runners) resets its own peak the same way right before
+   it sends the query and reads its `VmHWM` when the clock stops.
+3. While the runner runs, every `PSS_INTERVAL_S` (0.5 s) the orchestrator reads `smaps_rollup` of
+   every engine process and of every process in the runner's process group, adds them up for that
+   moment and keeps the largest sum (`peak_pss_sum`), the largest sum of each part (anonymous,
+   file-backed, shared memory) and each process's largest value. In the same sample it reads
+   `Dirty` and `Writeback` from `/proc/meminfo`.
+4. After the run it reads `VmHWM` of every engine process: `peak_rss` per process and their sum
+   `peak_rss_sum`. The kernel updates `VmHWM` before a process's RSS goes down, so it is the exact
+   peak, also of a peak that lasted milliseconds. `pswpout` and `pswpin` from `/proc/vmstat`, read
+   before and after, tell whether the run touched swap.
+
+The runners compute nothing of their own besides the row count (and the checksum in the warm-up)
+that the engine hands them; the orchestrator reads the result files of the write Parquet variants
+after the run, in a process of its own that is not sampled.
+
+### What the memory of a run is made of
+
+An example, Ballista at P = 4, overlap 7-8 written to Parquet (307 M result rows, about 15 GB as
+Arrow; memory and disk trial of 2026-12-22), in MiB:
+
+| Process | RSS before the query | Peak RSS | PSS before the query | Peak PSS |
+|---|---|---|---|---|
+| 4 executors (each) | 145-164 | 172-213 | 69-89 | 95-124 |
+| scheduler | 84 | 89 | 50 | 54 |
+| runner (`bench_client`) | - | 59 | - | 58 |
+| **sum** | | **889** | | **524** |
+
+Each executor took 30-50 MiB more RSS than before the query while 15 GB of result passed through it:
+the result is streamed, and most of the sum is what the processes hold anyway. The difference
+between the sums (889 against 524 MiB) is mostly the pages the processes share - the
+`ballista_node` binary (195 MiB) and the index file in `/dev/shm` - which RSS counts once per
+process. The parts of a run's memory:
+
+- **Code and libraries** (file-backed, `peak_pss_file_sum`): a Python process with pyarrow and
+  polars-bio imported takes 178 MiB RSS before it computes anything (84 MiB of it anonymous,
+  measured 2026-12-22); the `ballista_node` binary is 195 MiB, the native module of
+  sail-genomics 158 MiB, polars-bio's 284 MiB (on disk; a process keeps in memory the pages it
+  uses).
+- **What a process keeps between queries**: its runtime, sessions, worker threads and the memory
+  its allocator keeps after the warm-up. Sail's server at P = 4 has about 615 MiB PSS before the
+  measured query of overlap 7-8 and grows by about 180 MiB during it; its client (PySpark) takes
+  150-200 MiB.
+- **The index**, built once from the indexed input (next section): for overlap 7-8 in Ballista and
+  Sail the index of ex-anno (1.19 M intervals), about 50 MiB in `/dev/shm` (`peak_pss_shmem_sum`);
+  an index of ex-rna (9.94 M intervals) is an order of magnitude larger (nearest 7-8: an index file
+  of 797 MB).
+- **Batches in flight**: a batch of the probe input (8,192 rows in the kernels) becomes one
+  result batch, whose size is the number of matches. polars-bio's overlap 7-8 probes ex-anno against
+  an index of ex-rna, about 257 matches per probe row: 152 result batches with a median of 2.19 M
+  rows, 101 MiB (at most 140 MiB; measured at P = 1). Ballista and Sail probe ex-rna against the
+  index of ex-anno, about 31 matches per row: about 253,000 rows per batch (computed from the
+  rows, not measured). Each of the P partitions has such batches in flight, plus the buffers
+  between the operators.
+- **Writing the result** (write Parquet): a task holds the encoded pages of at most one row group
+  (1,048,576 rows), briefly twice that when the group is flushed; the data written and not yet on
+  the disk (`Dirty` + `Writeback`) reached about 0.4 GiB in the trial. It belongs to no process.
+
+### Where data is held whole
+
+No measured run holds its result whole: in result mode A every task reduces its result to one row,
+the write Parquet variants write the batches as they come, and the polars-bio runner releases
+every batch once it is counted. Only result mode `full`, which is not in the series, keeps it.
+Inputs are held whole where the algorithm needs them:
+
+| Operation | Ballista, Sail (the kernels) | polars-bio (its physical plan) |
+|---|---|---|
+| overlap | the indexed input is collected and indexed once - the smaller one (`ballista_right`, `sail_right`: df2); the other is streamed | `IntervalJoinExec mode=CollectLeft`: df2 is collected and indexed; df1 is streamed |
+| nearest | df2 collected (into one batch) and indexed; df1 streamed | `NearestExec`: df2 indexed; df1 streamed |
+| coverage | df2 collected and indexed; df1 streamed | `CountOverlapsExec`: df2 indexed; df1 streamed |
+| subtract | df2 collected and merged into the union of its intervals; df1 streamed | both inputs repartitioned by chromosome (`RepartitionExec Hash(contig)`) before `SubtractExec` |
+| merge | each task collects and sorts its part of the input; Ballista merges the sorted parts in one streaming pass, Sail's final task sorts the partial results | the input repartitioned by chromosome before `MergeExec` |
+
+### Why the largest runs fail on the validation machine
+
+The validation machine is a WSL2 virtual machine with 4.8 GiB of memory, of which the system and
+the orchestrator take part (an open VS Code about 0.9 GiB more). A run is invalid when the memory
+guard stops it (`MemAvailable` below 300 MiB) or when it touches swap at all (any `pswpout` or
+`pswpin`); swap is emptied before every block. The runs that fail:
+
+- **polars-bio overlap 7-8 at P = 8** (both endpoints): an index of ex-rna (several hundred MiB)
+  plus eight partitions of result batches of about 100 MiB each in flight and the buffers that
+  bring them to one consumer - 4.2 GiB of peak PSS at P = 8 against 1.5 GiB at P = 1. The memory
+  guard stops it, and the swap it causes spills into the next runs of the block. Skipped.
+- **`ballista_right` and `sail_right` overlap 7-8 at P = 8**: the same choice of the indexed side as
+  polars-bio, and the same mechanism (`sail_right` added 3.2 GB to the server). Skipped. The
+  default variants index the smaller input and fit at every P.
+- **polars-bio writing overlap 7-8 at P = 4**: its warm-up swapped out 0.8 MB and 27 MB in two runs
+  of 2026-12-22 (VS Code closed); in result mode A a warm-up that is invalid invalidates the
+  measured runs of its scenario.
+- **Small swaps while writing files**: with about 1 GB of result being written, the page cache
+  grows and Linux (`vm.swappiness` 60, the default) may move a few hundred pages of idle
+  processes to swap instead of dropping cached file data. That is not the run lacking memory, but
+  the rule above makes the run invalid. A lower `vm.swappiness` during a series would make it rarer.
+- **`sail_stream_py` overlap 7-8 and 8-7** (delivery series): Sail's server holds every row not yet
+  delivered over Spark Connect (no flow control), about 10 GB. Skipped.
+
+On a machine with more memory these cells fit; the rule (any swap invalidates a run) stays.
+
+### Not measured yet: the engine, our code and the scenario
+
+The numbers above are measured per process, not per component. How much of a run's memory is the
+engine itself, how much our code (the kernels, the Sail module, the runners) and how much the
+data of the scenario can be estimated later, outside the series:
+
+- the engine and its client started and idle, without a query (PSS of each process);
+- the same after a query on a few rows (our code and the session loaded, the allocators warm);
+- the scenario: the peak during it minus that baseline;
+- the file-backed part by mapping (`/proc/<pid>/smaps`: the engine's binary, our module, the
+  libraries); the heap by component only with an allocation profiler (e.g. heaptrack), as a
+  separate diagnostic.
+
 ## Known limitations
 
 - **DataFusion versions differ during the transition.** polars-bio 0.37 runs its interval
