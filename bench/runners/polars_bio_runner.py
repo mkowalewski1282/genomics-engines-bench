@@ -12,6 +12,13 @@ includes the held result, without the checksum buffers). Result mode A, as in
 `bench_client`: `count` adds up the rows of each batch and drops it at once (checksum null),
 `checksum` computes the checksum batch by batch inside the timing; `extra.checksum_s` is 0 in
 both. `extra.result_mode` names the mode.
+`--result-mode parquet --parquet-dir DIR`: the result is written to Parquet files in DIR through
+DataFusion's writer (`write_parquet` of the DataFrame polars-bio returns: its native binding takes
+only the codec, the other settings are DataFusion's defaults - those of the engines' files,
+bench/parquet_out.py), with `datafusion.execution.minimum_parallel_output_files` = threads (at
+least that many files written in parallel); the columns renamed to the normalised schema by name. The clock stops
+when the write returns (every file closed); after it, `sync` (`extra.sync_s`) and the rows from
+the files' footers; checksum null (the orchestrator reads the files back in validating runs).
 `phases.first_batch_s`: time to the first batch (no batches → equal to t_total_s).
 Threads: `--threads T` → `target_partitions = T` (pb.POLARS_BIO_MAX_THREADS; by default
 polars-bio computes on 1 partition). The orchestrator also sets POLARS_MAX_THREADS = T and
@@ -33,7 +40,8 @@ from pathlib import Path
 
 from bench.checksum import Checksum
 from bench.metrics import peak_rss, reset_peak_rss
-from bench.ops import UNARY_OPS, normalize_arrow
+from bench.ops import UNARY_OPS, normalize_arrow, polars_bio_names
+from bench.parquet_out import PARQUET_COMPRESSION, footer_stats, timed_sync
 from bench.runners.common import (
     add_result_mode, main_guard, parse_scenario, report_line, require_paths, scenario_parser,
 )
@@ -47,8 +55,10 @@ def source(path: Path) -> str:
 
 
 def run(op: str, left: Path, right: Path | None, cols: tuple[str, str, str], threads: int,
-        result_mode: str = "full") -> str:
+        result_mode: str = "full", parquet_dir: Path | None = None) -> str:
     require_paths(left, right)
+    if result_mode == "parquet":
+        return run_parquet(op, left, right, cols, threads, parquet_dir)
     import polars_bio as pb
 
     # Paths carry no coordinate-system metadata (in 0.37 only scan_*/read_* accept zero_based, and
@@ -103,6 +113,54 @@ def run(op: str, left: Path, right: Path | None, cols: tuple[str, str, str], thr
     )
 
 
+def run_parquet(op: str, left: Path, right: Path | None, cols: tuple[str, str, str], threads: int,
+                parquet_dir: Path) -> str:
+    """Result mode parquet (see the module documentation)."""
+    import polars_bio as pb
+
+    warnings.filterwarnings("ignore", message="Coordinate system metadata is missing")
+    pb.set_option("datafusion.bio.coordinate_system_zero_based", True)
+    pb.set_option(pb.POLARS_BIO_MAX_THREADS, threads)
+    # The demultiplexer of DataFusion's writer: at least `threads` files written in parallel.
+    pb.set_option("datafusion.execution.minimum_parallel_output_files", threads)
+    names = polars_bio_names(op, cols)
+    reset_peak_rss()
+    t0 = time.perf_counter()
+    if op in UNARY_OPS:
+        df = pb.merge(source(left), cols=list(cols), output_type="datafusion.DataFrame")
+    else:
+        df = getattr(pb, op)(
+            source(left), source(right), cols1=list(cols), cols2=list(cols),
+            output_type="datafusion.DataFrame",
+        )
+    # polars-bio's DataFrame is its own binding of DataFusion: it takes no `datafusion` expressions,
+    # so the columns are renamed by name (a projection, no copy) and must already be in order.
+    for src, dst in names.items():
+        df = df.with_column_renamed(src, dst)
+    got = [field.name for field in df.schema()]
+    if got != list(names.values()):
+        raise ValueError(f"{op}: polars-bio result columns {got}, expected {list(names.values())}")
+    df.write_parquet(f"{parquet_dir}/", PARQUET_COMPRESSION)
+    t_total_s = time.perf_counter() - t0
+    peak_rss_bytes = peak_rss()
+    sync_s = timed_sync()
+    stats = footer_stats(parquet_dir)
+    return report_line(
+        rows=stats.rows,
+        checksum=None,
+        t_total_s=t_total_s,
+        peak_rss_bytes=peak_rss_bytes,
+        phases={"first_batch_s": t_total_s},
+        extra={
+            "target_partitions": int(pb.get_option(pb.POLARS_BIO_MAX_THREADS)),
+            "checksum_s": 0.0,
+            "result_mode": "parquet",
+            "sync_s": sync_s,
+            "files": stats.files,
+        },
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = scenario_parser(PROG, "One scenario in polars-bio; result: one JSON line.")
     parser.add_argument("--threads", type=int, required=True, help="target_partitions polars-bio (≥ 1)")
@@ -111,7 +169,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.threads < 1:
         parser.error("--threads: expected an integer ≥ 1")
     return main_guard(
-        PROG, lambda: run(args.op, args.left, args.right, args.cols, args.threads, args.result_mode)
+        PROG, lambda: run(args.op, args.left, args.right, args.cols, args.threads, args.result_mode, args.parquet_dir)
     )
 
 

@@ -33,7 +33,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from bench import logscan
-from bench.config import SAIL_TRANSPORT, SAIL_VARIANTS, VARIANT_DELIVERY, VARIANT_ENV, Scenario
+from bench.config import PARQUET_VARIANTS, SAIL_TRANSPORT, SAIL_VARIANTS, VARIANT_DELIVERY, VARIANT_ENV, Scenario
 from bench.cpus import CpuLayout, control_cpus, cpus_for
 from bench.data.datasets import resolve
 from bench.procutil import EngineError, check_alive, free_port, wait_for_port
@@ -147,6 +147,19 @@ def result_mode_args(result_mode: str) -> list[str]:
     return [] if result_mode == "full" else ["--result-mode", result_mode]
 
 
+def parquet_args(writes_parquet: bool, parquet_dir: Path | None) -> list[str] | None:
+    """The runner's arguments of result mode parquet: a write Parquet variant writes in its warm-up
+    and its measured runs alike (the orchestrator checks the files), into the run's directory;
+    None for the other variants, which take no directory."""
+    if writes_parquet:
+        if parquet_dir is None:
+            raise ValueError("a write Parquet variant needs parquet_dir, the run's output directory")
+        return ["--result-mode", "parquet", "--parquet-dir", str(parquet_dir)]
+    if parquet_dir is not None:
+        raise ValueError(f"parquet_dir {parquet_dir} is only for the write Parquet variants")
+    return None
+
+
 def _python(module: str, cpus, args: list[str], env: dict[str, str]) -> Command:
     return Command(
         [*taskset(cpus), sys.executable, "-m", module, *args],
@@ -160,8 +173,10 @@ class PolarsBioEngine:
 
     supports_result_modes = True
 
-    def __init__(self, threads: int, cpus, data_root: Path):
+    def __init__(self, threads: int, cpus, data_root: Path, parquet: bool = False):
         self.threads, self.cpus, self.data_root = threads, tuple(cpus), data_root
+        #: polars_bio_parquet: the result written to Parquet files (bench/parquet_out.py).
+        self.writes_parquet = parquet
 
     def env_record(self) -> dict[str, str]:
         return {"POLARS_MAX_THREADS": str(self.threads)}
@@ -178,12 +193,12 @@ class PolarsBioEngine:
     def dead(self) -> list[str]:
         return []
 
-    def command(self, scenario: Scenario, result_mode: str = "full") -> Command:
+    def command(self, scenario: Scenario, result_mode: str = "full", parquet_dir: Path | None = None) -> Command:
+        mode = parquet_args(self.writes_parquet, parquet_dir) or result_mode_args(result_mode)
         return _python(
             "bench.runners.polars_bio_runner",
             self.cpus,
-            [*scenario_args(scenario, self.data_root), "--threads", str(self.threads),
-             *result_mode_args(result_mode)],
+            [*scenario_args(scenario, self.data_root), "--threads", str(self.threads), *mode],
             {"POLARS_MAX_THREADS": str(self.threads)},
         )
 
@@ -321,7 +336,8 @@ class BallistaEngine:
 
     def __init__(self, parallelism: int, cpus, *, system, profile: str, data_root: Path,
                  log_dir: Path, grpc_max_message_bytes: int = GRPC_MAX_MESSAGE_BYTES,
-                 variant_env: dict[str, str] | None = None, delivery: str | None = None):
+                 variant_env: dict[str, str] | None = None, delivery: str | None = None,
+                 parquet: bool = False):
         self.cpus, self.system = tuple(cpus), tuple(system)
         _require_cpus(parallelism, self.cpus)
         self.parallelism, self.profile = parallelism, profile
@@ -332,6 +348,10 @@ class BallistaEngine:
         #: None - result mode A (the result stays on the executors); "rust" / "python" - mode
         #: stream, every row received by bench_client or by the Python runner (VARIANT_DELIVERY).
         self.delivery = delivery
+        #: ballista_parquet: every task writes its part of the result to a Parquet file.
+        self.writes_parquet = parquet
+        if parquet and delivery is not None:
+            raise ValueError("a write Parquet variant delivers nothing to the client")
         self.env = {
             **base_env(),
             "BIO_TARGET_PARTITIONS": str(partitions),
@@ -440,7 +460,7 @@ class BallistaEngine:
     def dead(self) -> list[str]:
         return [name for name, proc in self.procs.items() if proc.poll() is not None]
 
-    def command(self, scenario: Scenario, result_mode: str = "full") -> Command:
+    def command(self, scenario: Scenario, result_mode: str = "full", parquet_dir: Path | None = None) -> Command:
         """bench_client on the system core. With a delivery (mode stream) the runner's
         `count` / `checksum` is what the receiver does with the delivered rows: bench_client
         `--result-mode stream-<mode>` with its built-in receiver ("rust"), or the Python runner
@@ -448,6 +468,9 @@ class BallistaEngine:
         env = {**self.env, "BALLISTA_SCHEDULER_URL": f"df://localhost:{self.port}"}
         client = str(ballista_binary("bench_client", self.profile))
         args = scenario_args(scenario, self.data_root)
+        parquet = parquet_args(self.writes_parquet, parquet_dir)
+        if parquet is not None:
+            return Command([*taskset(self.system), client, *args, *parquet], env, BALLISTA_DIR)
         if self.delivery is None:
             return Command([*taskset(self.system), client, *args, *result_mode_args(result_mode)], env, BALLISTA_DIR)
         if result_mode not in ("count", "checksum"):
@@ -467,8 +490,8 @@ class BallistaEngine:
 
     def explain_command(self, scenario: Scenario, target: Path, result_mode: str = "full") -> Command | None:
         """An extra, unmeasured EXPLAIN ANALYZE run (of the plan of the given result mode). None
-        with a delivery: the plan is that of `ballista` up to its top node."""
-        if self.delivery is not None:
+        with a delivery or with the Parquet files: the plan is that of `ballista` up to its top node."""
+        if self.delivery is not None or self.writes_parquet:
             return None
         command = self.command(scenario, result_mode)
         return Command([*command.argv, "--explain-analyze", str(target)], command.env, command.cwd)
@@ -508,13 +531,18 @@ class SailEngine:
     supports_result_modes = True
 
     def __init__(self, parallelism: int, cpus, *, system, data_root: Path, log_dir: Path,
-                 overlap_side: str = "smaller", delivery: str | None = None, transport: str | None = None):
+                 overlap_side: str = "smaller", delivery: str | None = None, transport: str | None = None,
+                 parquet: bool = False):
         self.cpus, self.system = tuple(cpus), tuple(system)
         _require_cpus(parallelism, self.cpus)
         self.parallelism, self.data_root, self.log_dir = parallelism, data_root, log_dir
         self.overlap_side, self.delivery, self.transport = overlap_side, delivery, transport
         if (delivery is None) != (transport is None):
             raise ValueError(f"a Sail delivery needs its transport: delivery={delivery!r}, transport={transport!r}")
+        #: sail_parquet: every task writes its part of the result to a Parquet file.
+        self.writes_parquet = parquet
+        if parquet and delivery is not None:
+            raise ValueError("a write Parquet variant delivers nothing to the client")
         self.proc: subprocess.Popen | None = None
         self.port: int | None = None
 
@@ -572,12 +600,13 @@ class SailEngine:
     def dead(self) -> list[str]:
         return ["sail_server"] if self.proc is not None and self.proc.poll() is not None else []
 
-    def command(self, scenario: Scenario, result_mode: str = "full") -> Command:
+    def command(self, scenario: Scenario, result_mode: str = "full", parquet_dir: Path | None = None) -> Command:
         """The runner on the system core. With a delivery (mode stream) its `count` / `checksum`
-        is what it does with the delivered rows."""
+        is what it does with the delivered rows; a write Parquet variant writes into `parquet_dir`."""
+        mode = parquet_args(self.writes_parquet, parquet_dir) or ["--result-mode", result_mode]
         args = [
             *scenario_args(scenario, self.data_root), "--remote", f"sc://127.0.0.1:{self.port}",
-            "--result-mode", result_mode, "--overlap-side", self.overlap_side,
+            *mode, "--overlap-side", self.overlap_side,
         ]
         if self.delivery is not None:
             if result_mode not in ("count", "checksum"):
@@ -617,18 +646,19 @@ def make_engine(variant: str, parallelism: int, *, layout: CpuLayout, data_root:
         return PolarsBioEngine(1, cpus_for(layout, 1), data_root)
     if variant == CONTROL_VARIANT:
         return PolarsBioEngine(CONTROL_THREADS, control_cpus(layout), data_root)
-    if variant == "polars_bio":
-        return PolarsBioEngine(parallelism, cpus_for(layout, parallelism), data_root)
+    if variant in ("polars_bio", "polars_bio_parquet"):
+        return PolarsBioEngine(parallelism, cpus_for(layout, parallelism), data_root,
+                               parquet=variant in PARQUET_VARIANTS)
     if variant in VARIANT_ENV:
         return BallistaEngine(
             parallelism, cpus_for(layout, parallelism), system=layout.system, profile=profile,
             data_root=data_root, log_dir=log_dir, variant_env=VARIANT_ENV[variant],
-            delivery=VARIANT_DELIVERY.get(variant),
+            delivery=VARIANT_DELIVERY.get(variant), parquet=variant in PARQUET_VARIANTS,
         )
     if variant in SAIL_VARIANTS:
         return SailEngine(
             parallelism, cpus_for(layout, parallelism), system=layout.system, data_root=data_root,
             log_dir=log_dir, overlap_side=SAIL_VARIANTS[variant], delivery=VARIANT_DELIVERY.get(variant),
-            transport=SAIL_TRANSPORT.get(variant),
+            transport=SAIL_TRANSPORT.get(variant), parquet=variant in PARQUET_VARIANTS,
         )
     raise ValueError(f"unknown variant {variant!r}")

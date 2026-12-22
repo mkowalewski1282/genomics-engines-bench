@@ -1,0 +1,49 @@
+# Smoke series of the write Parquet variants: every scenario of
+# engines_compare.yaml once, at P = 1 and 4, with its warm-up - the files' rows in every run and
+# the checksum of the rows read back in the warm-up must match the reference. A correctness series:
+# one control run at each end of a block, a wide drift tolerance (a single control run varies by
+# 10-15%, which invalidated whole blocks of the smoke run of 2026-12-22).
+#   uv run python -m bench.orchestrator bench/conf/endpoints_smoke.yaml \
+#       --swap-reset "sudo -n /usr/local/sbin/reset-swap"
+series: endpoints_smoke
+scenarios:
+  - {op: overlap, pair: "1-2"}
+  - {op: overlap, pair: "2-1"}
+  - {op: overlap, pair: "3-7"}
+  - {op: overlap, pair: "7-3"}
+  - {op: overlap, pair: "7-8"}
+  - {op: overlap, pair: "8-7"}
+  - {op: nearest, pair: "1-2"}
+  - {op: nearest, pair: "2-1"}
+  - {op: nearest, pair: "3-7"}
+  - {op: nearest, pair: "7-3"}
+  - {op: nearest, pair: "7-8"}
+  - {op: nearest, pair: "8-7"}
+  - {op: coverage, pair: "1-2"}
+  - {op: coverage, pair: "2-1"}
+  - {op: coverage, pair: "3-7"}
+  - {op: coverage, pair: "7-3"}
+  - {op: coverage, pair: "7-8"}
+  - {op: coverage, pair: "8-7"}
+  - {op: subtract, pair: "1-2"}
+  - {op: subtract, pair: "2-1"}
+  - {op: subtract, pair: "3-7"}
+  - {op: subtract, pair: "7-3"}
+  - {op: subtract, pair: "7-8"}
+  - {op: subtract, pair: "8-7"}
+  - {op: subtract, pair: "5-1"}
+  - {op: merge, dataset: 5}
+  - {op: merge, dataset: 1}
+  - {op: merge, dataset: 2}
+  - {op: merge, dataset: 3}
+  - {op: merge, dataset: 7}
+  - {op: merge, dataset: 8}
+variants: [polars_bio_parquet, ballista_parquet, sail_parquet]
+parallelism: [1, 4]
+repeats: 1
+warmup: 1
+control_repeats: 1
+control_tolerance: 0.5
+settle_s: 3.0
+seed: 20261203
+result_mode: a

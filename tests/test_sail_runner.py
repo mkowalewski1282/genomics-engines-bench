@@ -237,3 +237,27 @@ def test_missing_data_path_is_reported(server, tmp_path):
     r = run_runner(["--op", "merge", "--left", str(missing), "--remote", server.url])
     assert r.returncode == 1, r.stderr
     assert str(missing) in r.stderr and r.stdout == ""
+
+
+@pytest.mark.parametrize("op", OPS)
+def test_parquet_mode_writes_the_result(op, server, parquet_dirs, parquet_expected, tmp_path):
+    """Result mode parquet: every task writes its part of the result to its own file in the
+    directory; the rows are the tasks', the checksum is that of the files read back."""
+    from bench import parquet_out
+
+    out = tmp_path / "out"
+    out.mkdir()
+    got = report(run_runner([*scenario_args(op, *parquet_dirs), "--remote", server.url, "--result-mode", "parquet",
+                             "--parquet-dir", str(out)]))
+    rows, checksum = expected_report(op, parquet_expected[op])
+    assert got["rows"] == rows == parquet_out.footer_stats(out).rows
+    assert got["checksum"] is None
+    assert parquet_out.file_checksum(op, out) == checksum
+    assert got["extra"]["result_mode"] == "parquet" and got["extra"]["sync_s"] >= 0
+    assert parquet_out.footer_stats(out).files == got["extra"]["tasks"]
+
+
+def test_parquet_mode_takes_no_delivery(server, parquet_dirs, tmp_path):
+    r = run_runner([*scenario_args("overlap", *parquet_dirs), "--remote", server.url, "--result-mode", "parquet",
+                    "--parquet-dir", str(tmp_path), "--flight"])
+    assert r.returncode == 1 and "delivers nothing" in r.stderr

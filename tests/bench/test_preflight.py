@@ -22,6 +22,15 @@ def layout(tmp_path, cores):
     return read_layout(make(tmp_path, cores), affinity={t for core in cores for t in core})
 
 
+@pytest.fixture(autouse=True)
+def disk_mounts(tmp_path_factory, monkeypatch):
+    """Every test sees a mount table with one ext4 root: the checks do not depend on whether /tmp
+    of the machine running the tests is a tmpfs."""
+    mounts = tmp_path_factory.mktemp("mounts") / "mounts"
+    mounts.write_text("/dev/sdd / ext4 rw 0 0\n")
+    monkeypatch.setattr(preflight, "MOUNTS", mounts)
+
+
 def test_check_cpus_returns_skipped_parallelism(tmp_path):
     """3 SMT cores: system core + 4 CPUs, so P = 8 is skipped and the rest fits."""
     small = layout(tmp_path, [[0, 1], [2, 3], [4, 5]])
@@ -187,3 +196,75 @@ def test_leftover_index_dirs_on_tmpfs_are_rejected(tmp_path, monkeypatch):
     (tmp_path / "other_program").mkdir()
     with pytest.raises(ConfigError, match=r"3 MiB of memory: bench_ballista_index_abc"):
         preflight.check_index_leftovers()
+
+
+def test_preflight_creates_a_missing_output_dir(tmp_path):
+    out = tmp_path / "bench_output"
+    preflight.check_output_dir(out)
+    assert out.is_dir()
+
+
+def test_preflight_refuses_leftover_output(tmp_path):
+    out = tmp_path / "bench_output"
+    (out / "engines_compare-20261221-010203" / "run-00001").mkdir(parents=True)
+    with pytest.raises(ConfigError, match="left by a series .*rm -r"):
+        preflight.check_output_dir(out)
+
+
+def test_preflight_refuses_low_disk_space(tmp_path, monkeypatch):
+    usage = preflight.shutil.disk_usage(tmp_path)
+    monkeypatch.setattr(preflight.shutil, "disk_usage", lambda path: usage._replace(free=1 << 30))
+    with pytest.raises(ConfigError, match="free"):
+        preflight.check_output_dir(tmp_path / "bench_output")
+
+
+def test_output_dir_is_checked_only_for_parquet_variants(tmp_path, monkeypatch):
+    checked = []
+    monkeypatch.setattr(preflight, "check_output_dir", checked.append)
+    monkeypatch.setattr(preflight, "check_swap", lambda used: None)
+    monkeypatch.setattr(preflight, "check_tools", lambda variants: None)
+    monkeypatch.setattr(preflight, "check_kernels", lambda sail, ballista: None)
+    monkeypatch.setattr(preflight, "sail_build_info", lambda: None)
+    small = layout(tmp_path, [[0, 1], [2, 3], [4, 5]])
+    base = {"series": "s", "scenarios": [{"op": "merge", "dataset": 1}], "parallelism": [1], "seed": 1,
+            "output_dir": str(tmp_path / "out")}
+    preflight.run(parse({**base, "variants": ["polars_bio"]}), "debug", small)
+    assert checked == []
+    preflight.run(parse({**base, "variants": ["polars_bio_parquet"]}), "debug", small)
+    assert checked == [tmp_path / "out"]
+
+
+def test_preflight_refuses_an_output_dir_on_a_tmpfs(tmp_path, monkeypatch):
+    """Any tmpfs, also through a symlink: the files would take memory."""
+    target = tmp_path / "fast"
+    target.mkdir()
+    (tmp_path / "link").symlink_to(target)
+    mounts = tmp_path / "mounts"
+    mounts.write_text(f"/dev/sdd / ext4 rw 0 0\ntmpfs {target} tmpfs rw 0 0\n")
+    monkeypatch.setattr(preflight, "MOUNTS", mounts)
+    with pytest.raises(ConfigError, match="tmpfs"):
+        preflight.check_output_dir(tmp_path / "link" / "bench_output")
+    preflight.check_output_dir(tmp_path / "disk" / "bench_output")
+
+
+def test_the_last_mount_on_a_mount_point_is_the_visible_one(tmp_path, monkeypatch):
+    """A tmpfs mounted over an ext4 directory hides it: the later entry of the table counts."""
+    target = tmp_path / "over"
+    target.mkdir()
+    mounts = tmp_path / "mounts"
+    mounts.write_text(f"/dev/sdd / ext4 rw 0 0\n/dev/sde {target} ext4 rw 0 0\ntmpfs {target} tmpfs rw 0 0\n")
+    monkeypatch.setattr(preflight, "MOUNTS", mounts)
+    with pytest.raises(ConfigError, match="tmpfs"):
+        preflight.check_output_dir(target / "bench_output")
+
+
+def test_escaped_mount_points_are_matched(tmp_path, monkeypatch):
+    """The mount table escapes spaces, tabs, newlines and backslashes as octal (\\040, \\011, \\012, \\134)."""
+    target = tmp_path / "a\tb c"
+    target.mkdir()
+    escaped = str(target).replace("\t", "\\011").replace(" ", "\\040")
+    mounts = tmp_path / "mounts"
+    mounts.write_text(f"/dev/sdd / ext4 rw 0 0\ntmpfs {escaped} tmpfs rw 0 0\n")
+    monkeypatch.setattr(preflight, "MOUNTS", mounts)
+    with pytest.raises(ConfigError, match="tmpfs"):
+        preflight.check_output_dir(target / "bench_output")

@@ -179,3 +179,12 @@ def test_group_pids_finds_the_members_of_a_process_group(tmp_path):
 
 def test_real_group_pids_include_this_process():
     assert os.getpid() in metrics.group_pids(os.getpgid(0))
+
+
+def test_dirty_writeback_adds_dirty_and_writeback(fake_proc):
+    (fake_proc / "meminfo").write_text(MEMINFO + "Dirty:               100 kB\nWriteback:            20 kB\n")
+    assert metrics.dirty_writeback(fake_proc) == 120 * 1024
+
+
+def test_real_dirty_writeback_is_readable():
+    assert metrics.dirty_writeback() >= 0

@@ -261,8 +261,10 @@ uv run python -m bench.report bench/results/result_delivery/<timestamp>
 
 `bench/conf/engines_compare.yaml` runs the 31 scenarios of the index-once series with
 polars-bio, Ballista and Sail, both engines on the same kernels, at P = 1, 2, 4, 8 in result
-mode A, with two endpoints of the measurement (`VARIANT_ENDPOINT` in `bench/config.py`, the
-`endpoint` column of `summary.md`):
+mode A, with two endpoints of the measurement (since 2026-12-21): `compute` (the row count) and
+`write Parquet`. The delivery endpoints are measured by `bench/conf/result_delivery.yaml` and
+by series that name their variants (`VARIANT_ENDPOINT` in `bench/config.py`, the `endpoint`
+column of `summary.md`):
 
 | Endpoint | Variants | Where the clock stops | What the client has after the run |
 |---|---|---|---|
@@ -270,6 +272,7 @@ mode A, with two endpoints of the measurement (`VARIANT_ENDPOINT` in `bench/conf
 | deliver to Python | `ballista_flight_py`, `sail_flight_py`, `sail_stream_py` | the last row of the result has reached the Python client process | the row count (checksum in the warm-up); every row passed through the client and was released |
 | deliver to Rust | `ballista_flight_rs` | the last row has reached bench_client's Rust receiver | as above, in Rust |
 | both, in-process | `polars_bio` | the last result batch has passed through the runner's Python process | as above: polars-bio computes in the client's own process, so its batches reach Python without a copy |
+| write Parquet | `polars_bio_parquet`, `ballista_parquet`, `sail_parquet` | every result file is closed (footer written; its pages may still be in the page cache) | Parquet files with every row of the result, in a directory of its own per run; the program holds nothing of the result; the runner reports the rows. `sync` right after the clock gives the time to the disk (`sync_s`; `to disk` in `summary.md`) |
 
 No variant keeps the result after the run: the result of the largest scenarios (overlap 7-8 and
 8-7: 307 M rows, about 10 GB) does not fit in the memory of the validation machine. The
@@ -284,6 +287,36 @@ and sorting the hits for every probe row: the same results, subtract faster in b
 subtract scenarios by 10-40%). Subtract times of series before it are not comparable with later
 ones.
 
+**Write Parquet.** Every task of Ballista and Sail writes its part of the result to its own file
+`part-<task>-<partition>.parquet` with the node of genomics-interval-kernels (`ResultParquetExec`:
+the Parquet writer of arrow-rs, fed the result batches as they come, the file closed before the
+task returns its summary row); polars-bio writes through DataFusion's writer (`write_parquet` of
+the DataFrame it returns), at least P files in parallel. The settings are the same in all three:
+snappy, row groups of 1,048,576 rows, dictionary encoding, DataFusion's page and statistics
+defaults, the Arrow schema kept in the file's metadata (settings trial of 2026-12-21: zstd(1) gave
+files only 11% smaller, uncompressed 5% larger than snappy). The library is the same (`parquet`
+of arrow-rs), in version 59.3.2 in the engines and 58.1.0 in polars-bio (datafusion-python 53).
+One difference stays: DataFusion's writer encodes the columns of a file in parallel
+(`allow_single_file_parallelism`, its default, which polars-bio's `write_parquet` does not let
+the caller change), within the P CPUs of the run, while a task of Ballista or Sail encodes its
+file on its own thread. The files go to `output_dir` (configuration key, default
+`~/bench_output`; outside the repository, never on a tmpfs - the preflight checks the mount
+table): the orchestrator gives every run an
+empty directory of its own (`<output_dir>/<series>-<time>/run-NNNNN`), reads the footers after
+the clock in a process of its own (rows - they must equal the runner's -, files, bytes, the Parquet
+schema; a file without a footer makes the run invalid; in the warm-up also the checksum of the
+rows read back), and removes the directory, also after a killed run. The preflight refuses an `output_dir` with files left by a
+killed series or with less than `OUTPUT_MIN_FREE_BYTES` free (`bench/preflight.py`), and warns when
+`/mnt/c` (WSL's disk grows there) is short of space. Smoke: `bench/conf/endpoints_smoke.yaml`;
+memory and disk trial: `bench/conf/parquet_memory.yaml` (2026-12-22: Ballista and Sail fit every
+cell of the largest results at P = 1, 4, 8; 1.11 GiB of files per run at most, Dirty + Writeback
+up to about 0.4 GiB; polars-bio overlap 7-8 at P = 8 does not fit in 5 GB and is skipped; at P = 4
+its warm-up swapped out 0.8 MB once - the cell runs, and a warm-up that swaps leaves it without a
+valid run, as for every scenario in result mode A). The size
+of the files depends on the order of the result rows, which the engines and polars-bio produce
+differently (overlap 7-8: polars-bio 838 MiB, the engines 1131 MiB - another indexed side;
+subtract 5-1: 143 against 455 MiB - another algorithm) with the same writer settings.
+
 The Sail variants (`SAIL_VARIANTS` and `VARIANT_DELIVERY` in `bench/config.py`) differ in
 arguments of the client runner (`bench/runners/sail_runner.py`), not in an environment:
 
@@ -294,11 +327,13 @@ arguments of the client runner (`bench/runners/sail_runner.py`), not in an envir
 | `sail_stream_py` | as `sail` | every row streamed to the runner over Spark Connect (`--stream`): counted, in the warm-up checksummed, table by table | `ballista_flight_py` |
 | `sail_flight_py` | as `sail` | every row sent by the tasks over Arrow Flight to the runner's receiver (`--flight`; the transport of genomics-interval-kernels and the receiver of `ballista_flight_py`): counted, in the warm-up checksummed, batch by batch; Sail gets one summary row per task | `ballista_flight_py` |
 
-The series has `polars_bio`, `ballista`, `sail`, `sail_right`, `ballista_flight_py`,
-`ballista_flight_rs`, `sail_stream_py` and `sail_flight_py`: `ballista` against `sail` compares
-two engines computing with the same kernels; `ballista_flight_py` against `sail_flight_py`
-compares "compute and deliver every row to Python" with the same transport, and `sail_stream_py`
-shows Sail's own delivery (Spark Connect). About 6000 runs, 10-12 hours; `--variants a,b,...`
+The series has `polars_bio`, `ballista`, `sail`, `sail_right`, `polars_bio_parquet`,
+`ballista_parquet` and `sail_parquet`: `ballista` against `sail` compares two engines computing
+with the same kernels, the write Parquet variants the same engines writing the whole result with
+the same writer. (Until 2026-12-21 the series had the delivery variants instead of the write
+Parquet ones: `ballista_flight_py` against `sail_flight_py` compares "compute and deliver every
+row to Python" with the same transport, and `sail_stream_py` shows Sail's own delivery over Spark
+Connect.) About 5000 runs, 9-11 hours; `--variants a,b,...`
 runs a part of a series (recorded in its `env.json`). Before it,
 `bench/conf/engines_compare_smoke.yaml` (every variant, three scenarios, P = 1 and 4, about 10
 minutes) checks that every run is valid. Both follow the
@@ -308,6 +343,7 @@ minutes) checks that every run is valid. Both follow the
 cd engines/ballista-genomics && CARGO_BUILD_JOBS=1 cargo build --release --bins && cd ../..
 CARGO_BUILD_JOBS=1 uv sync --locked
 uv run python -m bench.orchestrator bench/conf/engines_compare_smoke.yaml
+uv run python -m bench.orchestrator bench/conf/endpoints_smoke.yaml
 uv run python -m bench.orchestrator bench/conf/engines_compare.yaml
 uv run python -m bench.report bench/results/engines_compare/<timestamp>
 ```
@@ -468,12 +504,12 @@ in Windows (and limit memory with `memory=` in `.wslconfig`); on native Linux ru
 `bench.report` writes one section per scenario (`## <op> <pair>`, or `## merge <dataset>`) with a
 table:
 
-| variant | endpoint | P | n valid | median [s] | min [s] | max [s] | speedup (self) | speedup vs polars-bio P=1 | peak RSS sum [MiB] | peak PSS sum [MiB] | note |
-|---|---|---|---|---|---|---|---|---|---|---|---|
-| polars_bio | compute, in-process Python | 1 | 1 | 1.084 | 1.084 | 1.084 | 1.00 | 1.00 | 461 | 449 |  |
-| ballista | compute | 1 | 1 | 1.068 | 1.068 | 1.068 | 1.00 | 1.01 | 382 | 342 |  |
-| ballista | compute | 4 | 1 | 0.583 | 0.583 | 0.583 | 1.83 | 1.86 | 789 | 303 |  |
-| sail | compute | 4 | 1 | 0.565 | 0.565 | 0.565 | - | 1.92 | 784 | 691 |  |
+| variant | endpoint | P | n valid | median [s] | min [s] | max [s] | speedup (self) | speedup vs polars-bio P=1 | peak RSS sum [MiB] | peak PSS sum [MiB] | to disk [s] | files [MiB] | Dirty+Writeback [MiB] | note |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| polars_bio | compute, in-process Python | 1 | 1 | 1.084 | 1.084 | 1.084 | 1.00 | 1.00 | 461 | 449 | - | - | - |  |
+| ballista | compute | 1 | 1 | 1.068 | 1.068 | 1.068 | 1.00 | 1.01 | 382 | 342 | - | - | - |  |
+| ballista | compute | 4 | 1 | 0.583 | 0.583 | 0.583 | 1.83 | 1.86 | 789 | 303 | - | - | - |  |
+| sail | compute | 4 | 1 | 0.565 | 0.565 | 0.565 | - | 1.92 | 784 | 691 | - | - | - |  |
 
 The rows above are abridged from a smoke series (nearest 3-7, one run per cell, 2026-12-11; the
 other variants and P values are left out). They only show the shape of the table and are not
@@ -492,7 +528,12 @@ PSS once.
 - `median`, `min`, `max`: `t_total_s` in seconds over the valid runs.
 - `speedup (self)`: the engine's median at P = 1 divided by its median at this P.
 - `speedup vs polars-bio P=1`: the single-threaded polars-bio median divided by this row's median.
-  Below 1.00 means slower than one polars-bio thread.
+  Below 1.00 means slower than one polars-bio thread. The write Parquet variants are compared with
+  `polars_bio_parquet` at P = 1, the others with `polars_bio`.
+- `to disk`, `files` (write Parquet only), `Dirty+Writeback`: medians over the valid runs of
+  `t_total_s + sync_s` (the time until the files are on the disk), of the size of the result
+  files in MiB, and of the peak of the system's `Dirty + Writeback` in MiB (below; sampled in
+  every run, as PSS, and taken only from runs with at least 3 samples).
 - `peak RSS sum`, `peak PSS sum`: medians over the valid runs of `peak_rss_sum` and
   `peak_pss_sum` in MiB (see [How to read the memory numbers](#how-to-read-the-memory-numbers)).
   The PSS median takes only runs with at least 3 samples (1 s or longer): a shorter run has only
@@ -537,6 +578,157 @@ the scheduler and the executors; Sail: the server) and for the runner.
   measure includes memory that no process maps: the page cache of the input files read and the
   part of an index file in `/dev/shm` not mapped yet use the machine's memory (`MemTotal -
   MemAvailable`) without belonging to a process.
+- **Dirty + Writeback** (`peak_dirty_writeback`, `base_dirty_writeback`; every run, it matters
+  for write Parquet): the
+  file data written by the programs and not yet on the disk (`Dirty`), or being written
+  (`Writeback`), from `/proc/meminfo`, sampled with PSS. It takes memory but belongs to no
+  process, so neither RSS nor PSS shows what writing the result costs; Linux holds only a share of
+  the free memory as dirty data and then makes the writers wait for the disk, so on a machine with
+  more memory held by the engine the writes are held back earlier.
+
+
+### How a run's memory is measured, step by step
+
+1. Before the run (after the pause `settle_s`), for every engine process - Ballista's scheduler and
+   executors, Sail's server; polars-bio has none, it computes in its runner - the orchestrator
+   writes `5` to `/proc/<pid>/clear_refs`: the kernel sets the process's peak (`VmHWM`) to its
+   current RSS. It then reads `VmRSS` (`base_rss`) and `smaps_rollup` (`base_pss`). The engine was
+   started for this scenario and has run its warm-up, so the base includes what the warm-up left
+   behind (memory the allocators keep for reuse).
+2. The runner (`bench_client`, the Python runners) resets its own peak the same way right before
+   it sends the query and reads its `VmHWM` when the clock stops.
+3. While the runner runs, every `PSS_INTERVAL_S` (0.5 s) the orchestrator reads `smaps_rollup` of
+   every engine process and of every process in the runner's process group, adds them up for that
+   moment and keeps the largest sum (`peak_pss_sum`), the largest sum of each part (anonymous,
+   file-backed, shared memory) and each process's largest value. In the same sample it reads
+   `Dirty` and `Writeback` from `/proc/meminfo`.
+4. After the run it reads `VmHWM` of every engine process: `peak_rss` per process and their sum
+   `peak_rss_sum`. The kernel updates `VmHWM` before a process's RSS goes down, so it is the exact
+   peak, also of a peak that lasted milliseconds. `pswpout` and `pswpin` from `/proc/vmstat`, read
+   before and after, tell whether the run touched swap.
+
+The runners compute nothing of their own besides the row count (and the checksum in the warm-up)
+that the engine hands them; the orchestrator reads the result files of the write Parquet variants
+after the run, in a process of its own that is not sampled.
+
+### What the memory of a run is made of
+
+An example, Ballista at P = 4, overlap 7-8 written to Parquet (307 M result rows, about 15 GB as
+Arrow; memory and disk trial of 2026-12-22), in MiB:
+
+| Process | RSS before the query | Peak RSS | PSS before the query | Peak PSS |
+|---|---|---|---|---|
+| 4 executors (each) | 145-164 | 172-213 | 69-89 | 95-124 |
+| scheduler | 84 | 89 | 50 | 54 |
+| runner (`bench_client`) | - | 59 | - | 58 |
+| **sum** | | **889** | | **524** |
+
+Each executor took 30-50 MiB more RSS than before the query while 15 GB of result passed through it:
+the result is streamed, and most of the sum is what the processes hold anyway. The difference
+between the sums (889 against 524 MiB) is mostly the pages the processes share - the
+`ballista_node` binary (195 MiB) and the index file in `/dev/shm` - which RSS counts once per
+process. The parts of a run's memory:
+
+- **Code and libraries** (file-backed, `peak_pss_file_sum`): a Python process with pyarrow and
+  polars-bio imported takes 178 MiB RSS before it computes anything (84 MiB of it anonymous,
+  measured 2026-12-22); the `ballista_node` binary is 195 MiB, the native module of
+  sail-genomics 158 MiB, polars-bio's 284 MiB (on disk; a process keeps in memory the pages it
+  uses).
+- **What a process keeps between queries**: its runtime, sessions, worker threads and the memory
+  its allocator keeps after the warm-up. Sail's server at P = 4 has about 615 MiB PSS before the
+  measured query of overlap 7-8 and grows by about 180 MiB during it; its client (PySpark) takes
+  150-200 MiB.
+- **The index**, built once from the indexed input (next section): for overlap 7-8 in Ballista and
+  Sail the index of ex-anno (1.19 M intervals), about 50 MiB in `/dev/shm` (`peak_pss_shmem_sum`);
+  an index of ex-rna (9.94 M intervals) is an order of magnitude larger (nearest 7-8: an index file
+  of 797 MB).
+- **Batches in flight**: a batch of the probe input (8,192 rows in the kernels) becomes one
+  result batch, whose size is the number of matches. polars-bio's overlap 7-8 probes ex-anno against
+  an index of ex-rna, about 257 matches per probe row: 152 result batches with a median of 2.19 M
+  rows, 101 MiB (at most 140 MiB; measured at P = 1). Ballista and Sail probe ex-rna against the
+  index of ex-anno, about 31 matches per row: about 253,000 rows per batch (computed from the
+  rows, not measured). Each of the P partitions has such batches in flight, plus the buffers
+  between the operators.
+- **Writing the result** (write Parquet): a task holds the encoded pages of at most one row group
+  (1,048,576 rows), briefly twice that when the group is flushed; the data written and not yet on
+  the disk (`Dirty` + `Writeback`) reached about 0.4 GiB in the trial. It belongs to no process.
+
+### Where data is held whole
+
+No measured run holds its result whole: in result mode A every task reduces its result to one row,
+the write Parquet variants write the batches as they come, and the polars-bio runner releases
+every batch once it is counted. Only result mode `full`, which is not in the series, keeps it.
+Inputs are held whole where the algorithm needs them:
+
+| Operation | Ballista, Sail (the kernels) | polars-bio (its physical plan) |
+|---|---|---|
+| overlap | the indexed input is collected and indexed once - the smaller one (`ballista_right`, `sail_right`: df2); the other is streamed | `IntervalJoinExec mode=CollectLeft`: df2 is collected and indexed; df1 is streamed |
+| nearest | df2 collected (into one batch) and indexed; df1 streamed | `NearestExec`: df2 indexed; df1 streamed |
+| coverage | df2 collected and indexed; df1 streamed | `CountOverlapsExec`: df2 indexed; df1 streamed |
+| subtract | df2 collected and merged into the union of its intervals; df1 streamed | both inputs repartitioned by chromosome (`RepartitionExec Hash(contig)`) before `SubtractExec` |
+| merge | each task collects and sorts its part of the input; Ballista merges the sorted parts in one streaming pass, Sail's final task sorts the partial results | the input repartitioned by chromosome before `MergeExec` |
+
+### Why the largest runs fail on the validation machine
+
+The validation machine is a WSL2 virtual machine with 4.8 GiB of memory, of which the system and
+the orchestrator take part (an open VS Code about 0.9 GiB more). A run is invalid when the memory
+guard stops it (`MemAvailable` below 300 MiB) or when it touches swap at all (any `pswpout` or
+`pswpin`); swap is emptied before every block. The runs that fail:
+
+- **polars-bio overlap 7-8 at P = 8** (both endpoints): an index of ex-rna (several hundred MiB)
+  plus eight partitions of result batches of about 100 MiB each in flight and the buffers that
+  bring them to one consumer - 4.2 GiB of peak PSS at P = 8 against 1.5 GiB at P = 1. The memory
+  guard stops it, and the swap it causes spills into the next runs of the block. Skipped.
+- **`ballista_right` and `sail_right` overlap 7-8 at P = 8**: the same choice of the indexed side as
+  polars-bio, and the same mechanism (`sail_right` added 3.2 GB to the server). Skipped. The
+  default variants index the smaller input and fit at every P.
+- **polars-bio writing overlap 7-8 at P = 4**: its warm-up swapped out 0.8 MB and 27 MB in two runs
+  of 2026-12-22 (VS Code closed); in result mode A a warm-up that is invalid invalidates the
+  measured runs of its scenario.
+- **Small swaps while writing files**: with about 1 GB of result being written, the page cache
+  grows and Linux (`vm.swappiness` 60, the default) may move a few hundred pages of idle
+  processes to swap instead of dropping cached file data. That is not the run lacking memory, but
+  the rule above makes the run invalid. A lower `vm.swappiness` during a series would make it rarer.
+- **`sail_stream_py` overlap 7-8 and 8-7** (delivery series): Sail's server holds every row not yet
+  delivered over Spark Connect (no flow control), about 10 GB. Skipped.
+
+On a machine with more memory these cells fit; the rule (any swap invalidates a run) stays.
+
+### Compared with the memory measurement of polars-bio-bench
+
+[polars-bio-bench](https://github.com/biodatageeks/polars-bio-bench) measures memory differently,
+so its numbers and ours are not directly comparable:
+
+| | polars-bio-bench (`src/run-memory-profiler.py`) | this benchmark |
+|---|---|---|
+| Tool | `memory_profiler` (`mprof run`): RSS of the Python process sampled every 0.1 s, the peak is the largest sample | `VmHWM` (the exact peak of RSS) and PSS sampled every 0.5 s |
+| Processes | the one Python process (children not included) | every engine process and the client's process group, added up |
+| End of the operation | end to end: read Parquet, compute, write CSV - `polars_bio` with `.collect()` (the whole result in memory before the CSV), `polars_bio_streaming` with `sink_csv` | the row count (result mode A) or Parquet files, always streamed; no variant holds the result |
+| Pairs in the memory benchmarks | 1-2 and 8-7, synthetic data | the 31 scenarios, overlap 7-8 among them |
+
+In 8-7 polars-bio indexes ex-anno, the smaller input: our polars-bio overlap 8-7 at P = 1 takes about
+0.55-0.6 GiB of PSS, in line with the streaming figure of the polars-bio paper (about 560 MB). The
+large numbers come from cases polars-bio-bench does not measure for memory: overlap 7-8 (the index of
+the larger input and result batches of about 100 MiB), P above 1, and engines of several processes.
+A one-to-one check is to run this benchmark's polars-bio runner under the same `mprof` on 1-2 and
+8-7 (not done yet).
+
+**Open: memory needs further attention.** The split between the engine, our code and the scenario
+(below), the cross-check with `mprof` and the cells that do not fit on the validation machine are
+still to be studied.
+
+### Not measured yet: the engine, our code and the scenario
+
+The numbers above are measured per process, not per component. How much of a run's memory is the
+engine itself, how much our code (the kernels, the Sail module, the runners) and how much the
+data of the scenario can be estimated later, outside the series:
+
+- the engine and its client started and idle, without a query (PSS of each process);
+- the same after a query on a few rows (our code and the session loaded, the allocators warm);
+- the scenario: the peak during it minus that baseline;
+- the file-backed part by mapping (`/proc/<pid>/smaps`: the engine's binary, our module, the
+  libraries); the heap by component only with an allocation profiler (e.g. heaptrack), as a
+  separate diagnostic.
 
 ## Known limitations
 

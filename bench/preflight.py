@@ -21,7 +21,7 @@ import sys
 from pathlib import Path
 
 from bench import metrics
-from bench.config import ConfigError, SeriesConfig
+from bench.config import PARQUET_VARIANTS, ConfigError, SeriesConfig
 from bench.cpus import SYSFS_CPU, CpuLayout, TopologyError, control_cpus, max_parallelism, read_layout
 from bench.engines import (
     CONTROL_THREADS, POLARS_BIO_COITREES_VARIANT, ballista_build_info, require_ballista_binaries,
@@ -183,6 +183,77 @@ def check_index_leftovers() -> None:
         )
 
 
+#: Free space the output directory of the write Parquet variants needs before a series: the
+#: largest result (overlap 7-8 and 8-7, 307 M rows) takes 1.11 GiB of files per run (memory and disk
+#: trial of 2026-12-22, bench/conf/parquet_memory.yaml); a run's files are removed after it, so
+#: this keeps a wide margin over twice that.
+OUTPUT_MIN_FREE_BYTES = 20 * 2**30
+#: Below this much free space on C: (WSL: the Linux disk is a growing file on C:, and a full C:
+#: stops WSL) a warning is printed.
+WINDOWS_C = Path("/mnt/c")
+WINDOWS_C_WARN_BYTES = 20 * 2**30
+
+
+#: The mount table: the filesystem of the output directory (no tmpfs - it is memory).
+MOUNTS = Path("/proc/mounts")
+
+
+def _filesystem_type(path: Path) -> str | None:
+    """The type of the filesystem `path` (resolved: symlinks followed) is on, from MOUNTS."""
+    real = Path(os.path.realpath(path))
+    best, kind = -1, None
+    try:
+        lines = MOUNTS.read_text().splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        fields = line.split()
+        if len(fields) < 3:
+            continue
+        # Spaces, tabs, newlines and backslashes are escaped as octal (\040, \011, \012, \134).
+        mountpoint = Path(re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), fields[1]))
+        if real == mountpoint or mountpoint in real.parents:
+            depth = len(mountpoint.parts)
+            # `>=`: of several mounts on one mount point the last one of the table is visible.
+            if depth >= best:
+                best, kind = depth, fields[2]
+    return kind
+
+
+def check_output_dir(path: Path) -> None:
+    """The output directory of the write Parquet variants (config `output_dir`): created if
+    missing; it must be empty - a series removes its files, so files left in it come from a series
+    that was killed (they would also take the space of this one) - and have
+    OUTPUT_MIN_FREE_BYTES free."""
+    path.mkdir(parents=True, exist_ok=True)
+    kind = _filesystem_type(path)
+    if kind in ("tmpfs", "ramfs"):
+        raise ConfigError(f"output_dir {path} is on a {kind} (memory): give a directory on a disk")
+    left = sorted(p.name for p in path.iterdir())
+    if left:
+        raise ConfigError(
+            f"output_dir {path} holds {', '.join(left[:5])}{' ...' if len(left) > 5 else ''} - left by a "
+            f"series that was killed; remove them (rm -r {path}/*) when no series runs"
+        )
+    free = shutil.disk_usage(path).free
+    if free < OUTPUT_MIN_FREE_BYTES:
+        raise ConfigError(
+            f"output_dir {path}: {free / 2**30:.1f} GiB free, the write Parquet variants need "
+            f"{OUTPUT_MIN_FREE_BYTES / 2**30:.0f} GiB"
+        )
+    if WINDOWS_C.is_dir():
+        try:
+            c_free = shutil.disk_usage(WINDOWS_C).free
+        except OSError:
+            return
+        if c_free < WINDOWS_C_WARN_BYTES:
+            print(
+                f"warning: {c_free / 2**30:.1f} GiB free on {WINDOWS_C} - the WSL disk grows on C:, "
+                "and a full C: stops WSL",
+                file=sys.stderr,
+            )
+
+
 def run(cfg: SeriesConfig, profile: str, layout: CpuLayout) -> list[int]:
     """All the checks; returns the P values the orchestrator will skip (a warning on stderr)."""
     skipped = check_cpus(cfg, layout)
@@ -195,6 +266,8 @@ def run(cfg: SeriesConfig, profile: str, layout: CpuLayout) -> list[int]:
         require_ballista_variant(profile)
         ballista = ballista_build_info(profile)
     check_kernels(sail_build_info() if uses_sail(cfg.variants) else None, ballista)
+    if PARQUET_VARIANTS & set(cfg.variants):
+        check_output_dir(cfg.output_dir)
     if skipped:
         print(
             f"warning: P = {', '.join(map(str, skipped))} exceed the {max_parallelism(layout)} CPUs "

@@ -37,6 +37,15 @@ def parse_scenario(parser: argparse.ArgumentParser, argv: list[str] | None) -> a
     if len(cols) != 3 or not all(cols):
         parser.error(f"--cols: expected three non-empty comma-separated names, got {args.cols!r}")
     args.cols = cols
+    if hasattr(args, "parquet_dir"):
+        if args.result_mode == "parquet" and args.parquet_dir is None:
+            parser.error("--result-mode parquet needs --parquet-dir DIR")
+        if args.result_mode != "parquet" and args.parquet_dir is not None:
+            parser.error(f"--parquet-dir needs --result-mode parquet, not {args.result_mode}")
+        if args.parquet_dir is not None:
+            args.parquet_dir = args.parquet_dir.expanduser().resolve()
+            if not args.parquet_dir.is_dir() or any(args.parquet_dir.iterdir()):
+                parser.error(f"--parquet-dir {args.parquet_dir}: expected an existing, empty directory")
     args.left = args.left.expanduser().resolve()
     if args.right is not None:
         args.right = args.right.expanduser().resolve()
@@ -52,14 +61,20 @@ def require_paths(*paths: Path | None) -> None:
 
 #: --result-mode of the runners that support result mode A (as `bench_client --result-mode`):
 #: full - the whole result, checksum after the clock; count - rows only, every batch dropped at
-#: once, checksum null; checksum - rows and the checksum computed while streaming.
-RESULT_MODES = ("full", "count", "checksum")
+#: once, checksum null; checksum - rows and the checksum computed while streaming; parquet - the
+#: result written to Parquet files in --parquet-dir (bench/parquet_out.py), checksum null, the
+#: time of `sync` after the clock in extra.sync_s.
+RESULT_MODES = ("full", "count", "checksum", "parquet")
 
 
 def add_result_mode(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--result-mode", choices=RESULT_MODES, default="full",
-        help="full (default), count or checksum (result mode A)",
+        help="full (default), count or checksum (result mode A), parquet (with --parquet-dir)",
+    )
+    parser.add_argument(
+        "--parquet-dir", type=Path,
+        help="result mode parquet: an existing, empty directory for the result files",
     )
 
 

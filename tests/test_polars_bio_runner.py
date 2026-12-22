@@ -121,3 +121,38 @@ def test_polars_bio_runner_count_mode_rows_match_full(op, parquet_dirs, parquet_
 def test_polars_bio_runner_rejects_unknown_result_mode(parquet_dirs):
     r = run_runner([*scenario_args("merge", *parquet_dirs), "--threads", "1", "--result-mode", "rows"])
     assert r.returncode == 2 and r.stdout == ""
+
+
+@pytest.mark.parametrize("op", OPS)
+def test_parquet_mode_writes_the_result(op, parquet_dirs, parquet_expected, tmp_path):
+    """Result mode parquet: polars-bio writes the result through DataFusion with the kernels'
+    settings into the directory; the rows are read from the footers after the clock."""
+    import pyarrow.parquet as pq
+
+    from bench import parquet_out
+    from bench.ops import OUTPUT_COLUMNS
+
+    out = tmp_path / "out"
+    out.mkdir()
+    got = report(run_runner([*scenario_args(op, *parquet_dirs), "--threads", "2", "--result-mode", "parquet",
+                             "--parquet-dir", str(out)]))
+    files = sorted(out.glob("*.parquet"))
+    assert files
+    assert got["rows"] == sum(parquet_expected[op].values()) == parquet_out.footer_stats(out).rows
+    assert got["checksum"] is None
+    assert parquet_out.file_checksum(op, out) == expected_checksum(op, parquet_expected)
+    assert got["extra"]["result_mode"] == "parquet"
+    assert got["extra"]["sync_s"] >= 0 and got["extra"]["files"] == len(files)
+    metadata = pq.read_metadata(files[0])
+    assert metadata.schema.names == list(OUTPUT_COLUMNS[op])
+    if metadata.num_row_groups:
+        assert metadata.row_group(0).column(0).compression == "SNAPPY"
+
+
+@pytest.mark.parametrize(
+    "extra", [["--result-mode", "parquet"], ["--result-mode", "count", "--parquet-dir", "."]],
+)
+def test_parquet_dir_goes_with_parquet_mode_only(extra, parquet_dirs):
+    r = run_runner([*scenario_args("merge", *parquet_dirs), "--threads", "1", *extra])
+    assert r.returncode == 2 and r.stdout == ""
+    assert "--parquet-dir" in r.stderr

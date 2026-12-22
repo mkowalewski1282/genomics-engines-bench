@@ -31,6 +31,10 @@ VARIANT_STYLE = {
     "sail_right": ("#0f7d8c", "<"),
     "sail_stream_py": ("#7a9a1f", ">"),
     "sail_flight_py": ("#3f8f3f", "*"),
+    # Write Parquet: a darker shade of the engine's colour, a marker of its own.
+    "polars_bio_parquet": ("#1a4f99", "h"),
+    "ballista_parquet": ("#a8471d", "p"),
+    "sail_parquet": ("#0d6b47", "d"),
 }
 VARIANT_ORDER = list(VARIANT_STYLE)
 #: Columns of the sampled PSS (orchestrator.PssSampler), added on 2026-12-11 (the shared-memory
@@ -41,6 +45,12 @@ VARIANT_ORDER = list(VARIANT_STYLE)
 MIN_PSS_SAMPLES = 3
 PSS_COLUMNS = ["peak_pss", "peak_pss_sum", "peak_pss_anon_sum", "peak_pss_file_sum", "peak_pss_shmem_sum",
                "base_pss", "pss_samples"]
+#: Columns of the write Parquet variants (2026-12-21): a series without them loads with them null.
+PARQUET_COLUMNS = ["sync_s", "output_files", "output_bytes", "output_schema", "peak_dirty_writeback",
+                   "base_dirty_writeback"]
+#: The polars-bio variant a variant's speedup is measured against at P = 1: that of its endpoint.
+POLARS_BIO_OF = {"polars_bio_parquet": "polars_bio_parquet", "ballista_parquet": "polars_bio_parquet",
+                 "sail_parquet": "polars_bio_parquet"}
 SURFACE, INK, INK_MUTED, GRID = "#fcfcfb", "#0b0b0b", "#52514e", "#e4e3df"
 
 
@@ -60,7 +70,7 @@ def load_runs(series_dir: Path) -> pl.DataFrame:
                 )
         to_parquet(jsonl, parquet)
     df = pl.read_parquet(parquet)
-    missing = [c for c in PSS_COLUMNS if c not in df.columns]
+    missing = [c for c in [*PSS_COLUMNS, *PARQUET_COLUMNS] if c not in df.columns]
     if missing:
         df = df.with_columns(pl.lit(None, dtype=SCHEMA[c]).alias(c) for c in missing)
         if set(df.columns) == set(SCHEMA):
@@ -94,6 +104,12 @@ def summarize(runs: pl.DataFrame) -> pl.DataFrame:
             (pl.col("peak_rss_sum").filter(pl.col("valid")).median() / 2**20).alias("peak_rss_sum_mib"),
             (pl.col("peak_pss_sum").filter(pl.col("valid") & (pl.col("pss_samples") >= MIN_PSS_SAMPLES)).median()
              / 2**20).alias("peak_pss_sum_mib"),
+            # The write Parquet variants: the time to the disk (close + sync after the clock), the
+            # size of the result files and the file data waiting for the disk (Dirty + Writeback).
+            (pl.col("t_total_s") + pl.col("sync_s")).filter(pl.col("valid")).median().alias("median_disk_s"),
+            (pl.col("output_bytes").filter(pl.col("valid")).median() / 2**20).alias("output_mib"),
+            (pl.col("peak_dirty_writeback").filter(pl.col("valid") & (pl.col("pss_samples") >= MIN_PSS_SAMPLES)).median()
+             / 2**20).alias("peak_dirty_writeback_mib"),
         )
         .join(reasons, on=keys, how="left")
         .with_columns(
@@ -106,19 +122,21 @@ def summarize(runs: pl.DataFrame) -> pl.DataFrame:
         .select("op", "pair", "variant", pl.col("median_s").alias("_base_self"))
     )
     base_pb = (
-        cells.filter((pl.col("variant") == "polars_bio") & (pl.col("parallelism") == 1))
-        .select("op", "pair", pl.col("median_s").alias("_base_pb"))
+        cells.filter(pl.col("variant").is_in(["polars_bio", *POLARS_BIO_OF.values()]) & (pl.col("parallelism") == 1))
+        .select("op", "pair", pl.col("variant").alias("_pb"), pl.col("median_s").alias("_base_pb"))
     )
     return (
         cells.join(base_self, on=["op", "pair", "variant"], how="left")
-        .join(base_pb, on=["op", "pair"], how="left")
+        .with_columns(pl.col("variant").replace_strict(POLARS_BIO_OF, default="polars_bio").alias("_pb"))
+        .join(base_pb, on=["op", "pair", "_pb"], how="left")
         .with_columns(
             (pl.col("_base_self") / pl.col("median_s")).alias("speedup_self"),
             (pl.col("_base_pb") / pl.col("median_s")).alias("speedup_vs_polars_bio_1"),
         )
         .select(
             "op", "pair", "variant", "parallelism", "smt", "n_valid", "median_s", "min_s", "max_s",
-            "speedup_self", "speedup_vs_polars_bio_1", "peak_rss_sum_mib", "peak_pss_sum_mib", "missing_reason",
+            "speedup_self", "speedup_vs_polars_bio_1", "peak_rss_sum_mib", "peak_pss_sum_mib", "median_disk_s",
+            "output_mib", "peak_dirty_writeback_mib", "missing_reason",
         )
         .sort(
             "op", "pair",
@@ -145,14 +163,18 @@ def _markdown(summary: pl.DataFrame) -> str:
         "result is computed and stays in the engine, the client gets only the row counts of the "
         "tasks; `deliver to Python` / `deliver to Rust` - every row of the result reaches a client "
         "process in that language and is counted there; polars-bio computes in the client's own "
-        "Python process, its batches pass through Python and are counted (both at once). No "
-        "variant keeps the result after the run.",
+        "Python process, its batches pass through Python and are counted (both at once); `write "
+        "Parquet` - every row is written to Parquet files, the clock stops when the files are "
+        "closed, and `to disk` adds the time of `sync` after it. No variant keeps the result after "
+        "the run. The speedup vs polars-bio compares a write Parquet variant with "
+        "polars_bio_parquet, the others with polars_bio.",
     ]
     for (op, pair), part in summary.group_by(["op", "pair"], maintain_order=True):
         out += ["", f"## {op} {pair}", ""]
         out.append("| variant | endpoint | P | n valid | median [s] | min [s] | max [s] | speedup (self) | "
-                   "speedup vs polars-bio P=1 | peak RSS sum [MiB] | peak PSS sum [MiB] | note |")
-        out.append("|---|---|---|---|---|---|---|---|---|---|---|---|")
+                   "speedup vs polars-bio P=1 | peak RSS sum [MiB] | peak PSS sum [MiB] | to disk [s] | "
+                   "files [MiB] | Dirty+Writeback [MiB] | note |")
+        out.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
         for r in part.iter_rows(named=True):
             p = f"{r['parallelism']}{'*' if r['smt'] else ''}"
             out.append(
@@ -160,7 +182,8 @@ def _markdown(summary: pl.DataFrame) -> str:
                 f"{_fmt(r['min_s'], '.3f')} | {_fmt(r['max_s'], '.3f')} | "
                 f"{_fmt(r['speedup_self'], '.2f')} | {_fmt(r['speedup_vs_polars_bio_1'], '.2f')} | "
                 f"{_fmt(r['peak_rss_sum_mib'], '.0f')} | {_fmt(r['peak_pss_sum_mib'], '.0f')} | "
-                f"{r['missing_reason'] or ''} |"
+                f"{_fmt(r['median_disk_s'], '.3f')} | {_fmt(r['output_mib'], '.0f')} | "
+                f"{_fmt(r['peak_dirty_writeback_mib'], '.0f')} | {r['missing_reason'] or ''} |"
             )
     return "\n".join(out) + "\n"
 
