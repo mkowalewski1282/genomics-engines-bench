@@ -42,7 +42,7 @@ from bench.cpus import CpuLayout, max_parallelism, read_layout, uses_smt
 from bench.data.datasets import data_dir
 from bench.engines import (
     BALLISTA_DIR, CONTROL_THREADS, CONTROL_VARIANT, PROFILES, REFERENCE_VARIANT, REPO, Command,
-    ballista_binary, ballista_build_info, make_engine, uses_ballista,
+    ballista_binary, ballista_build_info, dfd_binary, dfd_build_info, make_engine, uses_ballista, uses_dfd,
 )
 from bench.procutil import EngineError
 from bench.results import ResultsWriter, to_parquet
@@ -302,9 +302,13 @@ def git_commit() -> str:
     return f"{head}-dirty" if git("status", "--porcelain", "--untracked-files=no") else head
 
 
-def engine_versions(profile: str, *, ballista: bool, sail: bool = False) -> dict[str, str]:
-    """Versions of the engines and libraries of a run; for a series with Ballista, the SHA-256
-    sums of the binaries, for a series with Sail the build information and the SHA-256 sum of the
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else "missing"
+
+
+def engine_versions(profile: str, *, ballista: bool, sail: bool = False, dfd: bool = False) -> dict[str, str]:
+    """Versions of the engines and libraries of a run; for a series with Ballista or
+    datafusion-distributed, the SHA-256 sums of the binaries, for a series with Sail the build information and the SHA-256 sum of the
     native module of sail-genomics (so it is known exactly what was measured). Without Cargo.lock
     (an uninitialised Ballista submodule) the Ballista versions are "unknown" — a series without
     Ballista does not need its sources."""
@@ -326,10 +330,7 @@ def engine_versions(profile: str, *, ballista: bool, sail: bool = False) -> dict
     }
     if ballista:
         for name in ("ballista_node", "bench_client"):
-            path = ballista_binary(name, profile)
-            versions[f"{name}_sha256"] = (
-                hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else "missing"
-            )
+            versions[f"{name}_sha256"] = _sha256(ballista_binary(name, profile))
         try:
             info = ballista_build_info(profile)
         except (OSError, EngineError, ValueError, subprocess.SubprocessError) as e:
@@ -343,6 +344,15 @@ def engine_versions(profile: str, *, ballista: bool, sail: bool = False) -> dict
             info = {"error": str(e)[:200]}
         versions["sail_genomics_build_info"] = json.dumps(info, sort_keys=True)
         versions["sail_genomics_native_sha256"] = native_module_sha256()
+    if dfd:
+        for name in ("dfd_worker", "dfd_bench_client"):
+            versions[f"{name}_sha256"] = _sha256(dfd_binary(name, profile))
+        try:
+            info = dfd_build_info(profile)
+        except (OSError, EngineError, ValueError, subprocess.SubprocessError) as e:
+            info = {"error": str(e)[:200]}
+        versions["datafusion_distributed"] = f"{info.get('datafusion_distributed', 'unknown')} ({profile})"
+        versions["dfd_bench_client_version_info"] = json.dumps(info, sort_keys=True)
     return versions
 
 
@@ -416,6 +426,7 @@ class _Series:
         self.git_commit = git_commit()
         self.versions = json.dumps(engine_versions(
             profile, ballista=uses_ballista(cfg.variants), sail=preflight_checks.uses_sail(cfg.variants),
+            dfd=uses_dfd(cfg.variants),
         ))
 
     def record_env(self, label: str, engine) -> None:
@@ -920,7 +931,8 @@ def main(argv: list[str] | None = None) -> int:
         help="parent directory of databio-8p (default: $BENCH_DATA_ROOT or ~/bench_data)",
     )
     parser.add_argument("--results-dir", type=Path, default=REPO / "bench" / "results")
-    parser.add_argument("--ballista-profile", choices=PROFILES, default="release")
+    parser.add_argument("--ballista-profile", choices=PROFILES, default="release",
+                        help="cargo profile of the binaries of Ballista and datafusion-distributed")
     parser.add_argument(
         "--variants", metavar="A,B,...",
         help="run only these variants of the series (comma-separated; default: all of the YAML file)",

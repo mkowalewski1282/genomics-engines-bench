@@ -114,6 +114,13 @@ def test_every_variant_has_its_own_style():
     assert len(set(colors)) == len(VARIANTS) and len(set(markers)) == len(VARIANTS)
 
 
+def test_write_parquet_variants_are_compared_with_polars_bio_writing_parquet():
+    from bench.config import PARQUET_VARIANTS
+    from bench.report import POLARS_BIO_OF
+
+    assert POLARS_BIO_OF == dict.fromkeys(PARQUET_VARIANTS, "polars_bio_parquet")
+
+
 def test_summary_names_the_endpoint_of_every_variant(tmp_path):
     """summary.md says where the clock of every variant stops."""
     from bench.report import _markdown

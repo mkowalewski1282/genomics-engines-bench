@@ -4,3 +4,6 @@
 [submodule "engines/sail-genomics"]
 	path = engines/sail-genomics
 	url = ../sail-genomics
+[submodule "engines/datafusion-distributed-genomics"]
+	path = engines/datafusion-distributed-genomics
+	url = ../datafusion-distributed-genomics

@@ -1,6 +1,6 @@
-# Engines comparison series: polars-bio, Ballista and Sail on the same kernels
+# Engines comparison series: polars-bio, Ballista, Sail and datafusion-distributed on the same kernels
 # (genomics-interval-kernels: the same index, planning, probe kernels, checksum and result writer
-# in both engines, the same pinned commit - checked by the preflight), at P = 1, 2, 4 and 8 CPUs.
+# in every engine, the same pinned commit - checked by the preflight), at P = 1, 2, 4 and 8 CPUs.
 #   uv run python -m bench.orchestrator bench/conf/engines_compare.yaml \
 #       --swap-reset "sudo -n /usr/local/sbin/reset-swap"
 # (--swap-reset: swap emptied before the preflight and before every block; README, Run protocol.)
@@ -35,16 +35,21 @@
 #   polars_bio_parquet  as polars_bio, the result written to Parquet files (at least P files in
 #                       parallel);
 #   ballista_parquet    as ballista, every task writes its part of the result to its own file;
-#   sail_parquet        as sail, every task writes its part of the result to its own file.
+#   sail_parquet        as sail, every task writes its part of the result to its own file;
+#   datafusion_distributed          P workers on one CPU each, the client on the system core is the
+#                       coordinator (and computes the last phase of merge); the index as in ballista;
+#                       result mode A;
+#   datafusion_distributed_parquet  as datafusion_distributed, every task writes its part of the
+#                       result to its own file.
 # The engines differ around the kernels (README, "Engine differences").
 #
 # Runs (bench/orchestrator.py, run_block): a block = 2·10 control runs + 31 scenarios, each on a
 # freshly started engine with its warm-up and 5 rounds one after another = 206 runs; sail_right
-# blocks 2·10 + 6·6 = 56; 28 blocks (24 of the other variants, 4 of sail_right) = 24·206 + 4·56 =
-# 5168 runs, fewer the P = 8 blocks on a machine without 8 CPUs outside the system core and the
+# blocks 2·10 + 6·6 = 56; 36 blocks (32 of the other variants, 4 of sail_right) = 32·206 + 4·56 =
+# 6816 runs, fewer the P = 8 blocks on a machine without 8 CPUs outside the system core and the
 # cells skipped below. The write Parquet runs add `sync`, the
 # footer check and the removal of the files, the warm-ups also reading the files back: expect
-# about 9-11 hours (the series of 2026-12-12 with 8 variants took 9.3). A part of it: --variants.
+# about 12-14.5 hours (the series of 2026-12-12 with 8 variants took 9.3). A part of it: --variants.
 series: engines_compare
 scenarios:
   - {op: overlap, pair: "1-2"}
@@ -78,7 +83,8 @@ scenarios:
   - {op: merge, dataset: 3}
   - {op: merge, dataset: 7}
   - {op: merge, dataset: 8}
-variants: [polars_bio, ballista, sail, sail_right, polars_bio_parquet, ballista_parquet, sail_parquet]
+variants: [polars_bio, ballista, sail, sail_right, polars_bio_parquet, ballista_parquet, sail_parquet,
+           datafusion_distributed, datafusion_distributed_parquet]
 parallelism: [1, 2, 4, 8]
 repeats: 5
 warmup: 1

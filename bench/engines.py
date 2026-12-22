@@ -3,8 +3,10 @@ Ballista cluster, the Sail server and the runner commands.
 
 Equal resources at parallelism P: polars-bio — one process with P threads on P CPUs; Ballista —
 P executors with 1 slot each, every one pinned to a single CPU; Sail — one server process with
-P workers of 1 slot each, pinned to P CPUs. The Ballista scheduler and the clients run on the
-system core. An engine has a `cpus` attribute — the block's CPUs (recorded in the results,
+P workers of 1 slot each, pinned to P CPUs; datafusion-distributed — P worker processes, every one
+pinned to a single CPU. The Ballista scheduler and the clients run on the system core; the client of
+datafusion-distributed is also its coordinator (it plans the query and computes the last phase of
+merge). An engine has a `cpus` attribute — the block's CPUs (recorded in the results,
 SMT flag).
 
 An engine's interface: start(), stop(), restart(), command(scenario) → Command,
@@ -12,7 +14,8 @@ server_pids() → {name: PID} (long-lived processes whose peak memory the orches
 measures) and shuffle_dirs() → the executors' working directories (shuffle volume).
 log_mark() and log_metrics(mark) → counters from the engine process logs for the duration of a
 run (Sail workers, Ballista broadcast).
-explain_command(scenario, file) → Command or None (EXPLAIN ANALYZE; Ballista only).
+explain_command(scenario, file) → Command or None (EXPLAIN ANALYZE; Ballista and
+datafusion-distributed).
 dead() → names of engine processes that died; stop(grace_s) and restart(grace_s) — SIGKILL
 grace_s seconds after SIGTERM.
 env_record() → environment variables set by the tool (recorded in the series' env.json)."""
@@ -33,7 +36,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from bench import logscan
-from bench.config import PARQUET_VARIANTS, SAIL_TRANSPORT, SAIL_VARIANTS, VARIANT_DELIVERY, VARIANT_ENV, Scenario
+from bench.config import (
+    DFD_VARIANTS, PARQUET_VARIANTS, SAIL_TRANSPORT, SAIL_VARIANTS, VARIANT_DELIVERY, VARIANT_ENV, Scenario,
+)
 from bench.cpus import CpuLayout, control_cpus, cpus_for
 from bench.data.datasets import resolve
 from bench.procutil import EngineError, check_alive, free_port, wait_for_port
@@ -47,7 +52,7 @@ REPO = Path(__file__).resolve().parent.parent
 #: overlap 7-8 at P = 8: memory guard, swap); with these settings a pyarrow Flight server fed
 #: at the same rate peaked at 0.5-0.85 GB instead of 1.6 GB, at the same throughput.
 PYTHON_RECEIVER_ENV = {"ARROW_DEFAULT_MEMORY_POOL": "system", "MALLOC_ARENA_MAX": "2"}
-#: Where Ballista's index directory (BIO_INDEX_DIR) lives: a tmpfs, so an index file never goes
+#: Where the index directory (BIO_INDEX_DIR) of Ballista and datafusion-distributed lives: a tmpfs, so an index file never goes
 #: to disk. On ext4 the index file of nearest 7-8 (797 MB, more than the kernel lets wait for
 #: writeback) was throttled to the speed of the disk: 3-13 s of a 5-15 s query, for a file
 #: removed right after the query (diagnosis of 2026-12-11). Without it (macOS) the directory
@@ -71,6 +76,11 @@ def ballista_dir() -> Path:
 
 
 BALLISTA_DIR = ballista_dir()
+#: The datafusion-distributed project: the engines/datafusion-distributed-genomics submodule.
+DFD_DIR = REPO / "engines" / "datafusion-distributed-genomics"
+#: Smallest number of tasks of a datafusion-distributed query: a stage of a single task runs in the
+#: client, not on a worker. At P = 1 the only worker therefore gets two tasks.
+DFD_MIN_TASKS = 2
 PROFILES = ("release", "debug")
 #: Ballista gRPC message limit: in nearest and coverage the stage plan carries the whole
 #: broadcast table (~29 MiB for 2-7, ~56 MiB for 7-0). Ballista 55 encodes the plan separately for
@@ -111,7 +121,7 @@ SAIL_START_ATTEMPTS = 3
 #: value exported e.g. in .bashrc (SAIL_MODE, POLARS_MAX_THREADS, RUST_LOG…) would silently
 #: change the run's configuration. An engine sets the ones it needs itself — see env_record().
 INHERITED_PREFIXES = (
-    "SAIL_", "BALLISTA_", "POLARS_", "BIO_", "SPARK_", "PYSPARK_", "RUST_LOG", "DIST_OUTPUT_DIR",
+    "SAIL_", "BALLISTA_", "DFD_", "POLARS_", "BIO_", "SPARK_", "PYSPARK_", "RUST_LOG", "DIST_OUTPUT_DIR",
     "DATAFUSION_", "TOKIO_", "RAYON_", "OMP_",
 )
 
@@ -230,49 +240,60 @@ def ballista_binary(name: str, profile: str) -> Path:
     return BALLISTA_DIR / "target" / profile / name
 
 
-def ballista_sources(binary: str | None = None) -> list[Path]:
-    """Sources shared by the Ballista binaries: Cargo.toml, Cargo.lock, build.rs and the Rust code
-    in src/ (except src/bin/) - without documentation, whose change does not require a rebuild.
-    The shared kernels (genomics-interval-kernels) are a git dependency pinned by rev: a new rev
-    changes Cargo.toml and Cargo.lock, which are tracked here. With a binary name, its own entry
+def crate_sources(root: Path, binary: str | None = None) -> list[Path]:
+    """Sources shared by the binaries of an engine's crate: Cargo.toml, Cargo.lock, build.rs and the
+    Rust code in src/ (except src/bin/) - without documentation, whose change does not require a
+    rebuild. The shared kernels (genomics-interval-kernels) are a git dependency pinned by rev: a new
+    rev changes Cargo.toml and Cargo.lock, which are tracked here. With a binary name, its own entry
     point src/bin/<name>.rs is added: cargo relinks only the binaries whose entry points changed,
     so other binaries' entry points do not count."""
-    files = [BALLISTA_DIR / "Cargo.toml", BALLISTA_DIR / "Cargo.lock", BALLISTA_DIR / "build.rs"]
+    files = [root / "Cargo.toml", root / "Cargo.lock", root / "build.rs"]
     # The build configuration: the target CPU decides the COITree variant (`.cargo/config.toml`).
-    files += [BALLISTA_DIR / ".cargo" / "config.toml", BALLISTA_DIR / "rust-toolchain.toml"]
-    src, bin_dir = BALLISTA_DIR / "src", BALLISTA_DIR / "src" / "bin"
+    files += [root / ".cargo" / "config.toml", root / "rust-toolchain.toml"]
+    src, bin_dir = root / "src", root / "src" / "bin"
     files.extend(p for p in src.rglob("*.rs") if p.is_file() and bin_dir not in p.parents)
     if binary is not None:
         files.append(bin_dir / f"{binary}.rs")
     return [p for p in files if p.exists()]
 
 
-def require_ballista_binaries(profile: str) -> None:
+def _require_binaries(engine: str, root: Path, names: tuple[str, ...], profile: str, submodule: Path) -> None:
     """The binaries exist and each is newer than its own sources (shared ones and its entry
     point) — otherwise the measurement would cover code from before the latest change."""
-    names = ("ballista_node", "bench_client")
-    binaries = {name: ballista_binary(name, profile) for name in names}
+    binaries = {name: root / "target" / profile / name for name in names}
     flag = "--release " if profile == "release" else ""
-    where = _shown(BALLISTA_DIR)
+    bins = " ".join(f"--bin {name}" for name in names)
+    where = _shown(root)
     build = (
-        f"cd {where} && CARGO_BUILD_JOBS=1 cargo build {flag}--bin ballista_node --bin bench_client"
+        f"cd {where} && CARGO_BUILD_JOBS=1 cargo build {flag}{bins}"
         f" (if cargo has nothing to rebuild, touch {where}/src/lib.rs first)"
     )
     missing = [str(b) for b in binaries.values() if not b.exists()]
-    submodule = _ballista_submodule()
     if missing and submodule.is_dir() and not (submodule / "Cargo.toml").is_file():
         sub = _shown(submodule)
         raise EngineError(
-            f"missing Ballista binaries: the {sub} submodule is not initialised - run "
+            f"missing {engine} binaries: the {sub} submodule is not initialised - run "
             f"git submodule update --init --recursive, then build: cd {sub} && CARGO_BUILD_JOBS=1 "
-            f"cargo build {flag}--bin ballista_node --bin bench_client"
+            f"cargo build {flag}{bins}"
         )
     if missing:
         raise EngineError(f"missing binary {', '.join(missing)} - build it: {build}")
     for name, binary in binaries.items():
-        newest = max(ballista_sources(name), key=lambda p: p.stat().st_mtime, default=None)
+        newest = max(crate_sources(root, name), key=lambda p: p.stat().st_mtime, default=None)
         if newest is not None and binary.stat().st_mtime < newest.stat().st_mtime:
             raise EngineError(f"binary {binary} is older than {newest} - rebuild it: {build}")
+
+
+def require_ballista_binaries(profile: str) -> None:
+    _require_binaries("Ballista", BALLISTA_DIR, ("ballista_node", "bench_client"), profile, _ballista_submodule())
+
+
+def dfd_binary(name: str, profile: str) -> Path:
+    return DFD_DIR / "target" / profile / name
+
+
+def require_dfd_binaries(profile: str) -> None:
+    _require_binaries("datafusion-distributed", DFD_DIR, ("dfd_worker", "dfd_bench_client"), profile, DFD_DIR)
 
 
 #: The COITree variant of the polars-bio 0.37 wheel per machine: the Linux x86_64 wheel is built
@@ -284,10 +305,23 @@ def uses_ballista(variants) -> bool:
     return any(v.startswith("ballista") for v in variants)
 
 
+def uses_dfd(variants) -> bool:
+    return any(v in DFD_VARIANTS for v in variants)
+
+
 def ballista_build_info(profile: str) -> dict:
     """What the measured bench_client reports about its build (`--version-info`: versions, the
     Ballista settings of the cluster configuration, the COITree variant)."""
-    binary = ballista_binary("bench_client", profile)
+    return _version_info(ballista_binary("bench_client", profile))
+
+
+def dfd_build_info(profile: str) -> dict:
+    """What the measured dfd_bench_client reports about its build (`--version-info`: versions, the
+    compression of the exchanges, the COITree variant, the kernels)."""
+    return _version_info(dfd_binary("dfd_bench_client", profile))
+
+
+def _version_info(binary: Path) -> dict:
     done = subprocess.run([str(binary), "--version-info"], capture_output=True, text=True, timeout=60)
     if done.returncode != 0:
         raise EngineError(f"{binary} --version-info failed: {done.stderr.strip()[-500:]}")
@@ -310,6 +344,27 @@ def require_ballista_variant(profile: str) -> None:
             f"rebuild without RUSTFLAGS: cd {where} && touch src/lib.rs && env -u RUSTFLAGS "
             f"-u CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_JOBS=1 cargo build {flag}--bin ballista_node --bin bench_client"
         )
+
+
+def _stop_processes(procs: dict[str, subprocess.Popen], grace_s: float) -> None:
+    """SIGTERM to all, SIGKILL to those still running after `grace_s` seconds; empties `procs`."""
+    for proc in procs.values():
+        if proc.poll() is None:
+            proc.terminate()
+    deadline = time.monotonic() + grace_s
+    for proc in procs.values():
+        try:
+            proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+    procs.clear()
+
+
+def _index_metrics(text: str) -> dict:
+    """The index build time from the log of a run (`index_build_s`, when a process built an index)."""
+    index_build_s = logscan.index_build_s(text)
+    return {} if index_build_s is None else {"index_build_s": index_build_s}
 
 
 def _registered_executors(port: int) -> int:
@@ -434,17 +489,7 @@ class BallistaEngine:
         raise EngineError(f"{message} after {timeout:.0f} s; logs: {self.log_dir}")
 
     def stop(self, grace_s: float = BALLISTA_STOP_GRACE_S) -> None:
-        for proc in self.procs.values():
-            if proc.poll() is None:
-                proc.terminate()
-        deadline = time.monotonic() + grace_s
-        for proc in self.procs.values():
-            try:
-                proc.wait(timeout=max(0.0, deadline - time.monotonic()))
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
-        self.procs.clear()
+        _stop_processes(self.procs, grace_s)
         self.work_dirs.clear()
         if self._tmp is not None:
             shutil.rmtree(self._tmp, ignore_errors=True)
@@ -503,12 +548,7 @@ class BallistaEngine:
         """The index build time (`index_build_s`, when an executor built an index in this run).
         No broadcast is measured any more: task plans carry no data (the `broadcast_bytes`
         column stays null)."""
-        text = logscan.text_since(mark)
-        metrics = {}
-        index_build_s = logscan.index_build_s(text)
-        if index_build_s is not None:
-            metrics["index_build_s"] = index_build_s
-        return metrics
+        return _index_metrics(logscan.text_since(mark))
 
     def server_pids(self) -> dict[str, int]:
         return {name: proc.pid for name, proc in self.procs.items()}
@@ -636,6 +676,116 @@ class SailEngine:
         return []
 
 
+class DatafusionDistributedEngine:
+    """P workers of datafusion-distributed (`dfd_worker`), worker k on a single CPU, cpus[k-1]. There is
+    no scheduler process: the client (`dfd_bench_client`, on the system core) is the coordinator - it
+    plans the query, sends the tasks to the workers of DFD_WORKERS (task k to worker k mod P) and
+    computes the last phase of merge. BIO_TARGET_PARTITIONS = the number of tasks = P (at least
+    DFD_MIN_TASKS). BIO_INDEX_DIR: one directory for all processes and the client, on the tmpfs
+    INDEX_TMPFS (otherwise a temporary directory), removed on stop, as in BallistaEngine."""
+
+    supports_result_modes = True
+
+    def __init__(self, parallelism: int, cpus, *, system, profile: str, data_root: Path, log_dir: Path,
+                 variant_env: dict[str, str], parquet: bool = False):
+        self.cpus, self.system = tuple(cpus), tuple(system)
+        _require_cpus(parallelism, self.cpus)
+        self.parallelism, self.profile = parallelism, profile
+        self.data_root, self.log_dir = data_root, log_dir
+        self.variant_env = dict(variant_env)
+        #: datafusion_distributed_parquet: every task writes its part of the result to a Parquet file.
+        self.writes_parquet = parquet
+        self.env = {
+            **base_env(), "BIO_TARGET_PARTITIONS": str(max(parallelism, DFD_MIN_TASKS)), **self.variant_env,
+        }
+        self.procs: dict[str, subprocess.Popen] = {}
+        self.workers: list[str] = []
+        self._index_tmp: Path | None = None
+
+    def env_record(self) -> dict[str, str]:
+        return {k: self.env[k] for k in ("BIO_TARGET_PARTITIONS", *self.variant_env)}
+
+    def start(self) -> None:
+        """Start the workers; after a failed start (a port taken in the meantime) start again, on new
+        ports, up to BALLISTA_START_ATTEMPTS times. Logs of later attempts are appended."""
+        require_dfd_binaries(self.profile)
+        for attempt in range(1, BALLISTA_START_ATTEMPTS + 1):
+            try:
+                self._start_once()
+                return
+            except EngineError:
+                if attempt == BALLISTA_START_ATTEMPTS:
+                    raise
+
+    def _start_once(self) -> None:
+        self.log_dir.mkdir(parents=True, exist_ok=True)
+        tmpfs = INDEX_TMPFS if INDEX_TMPFS.is_dir() else None
+        self._index_tmp = Path(tempfile.mkdtemp(prefix=INDEX_DIR_PREFIX, dir=tmpfs))
+        self.env["BIO_INDEX_DIR"] = str(self._index_tmp / "index")
+        try:
+            ports = [free_port() for _ in self.cpus]
+            for k, (cpu, port) in enumerate(zip(self.cpus, ports), start=1):
+                with self._log(k).open("a") as log:
+                    self.procs[f"worker_{k}"] = subprocess.Popen(
+                        [*taskset((cpu,)), str(dfd_binary("dfd_worker", self.profile)), "--listen", f"127.0.0.1:{port}"],
+                        cwd=DFD_DIR, env=self.env, stdout=log, stderr=subprocess.STDOUT,
+                    )
+            for k, port in enumerate(ports, start=1):
+                name = f"worker_{k}"
+                wait_for_port(port, self.procs[name], name=name, log=self._log(k))
+            self.workers = [f"http://127.0.0.1:{port}" for port in ports]
+        except BaseException:
+            self.stop()
+            raise
+
+    def _log(self, k: int) -> Path:
+        return self.log_dir / f"worker_{k}.log"
+
+    def stop(self, grace_s: float = BALLISTA_STOP_GRACE_S) -> None:
+        _stop_processes(self.procs, grace_s)
+        self.workers = []
+        if self._index_tmp is not None:
+            shutil.rmtree(self._index_tmp, ignore_errors=True)
+            self._index_tmp = None
+
+    def restart(self, grace_s: float = BALLISTA_STOP_GRACE_S) -> None:
+        self.stop(grace_s)
+        self.start()
+
+    def dead(self) -> list[str]:
+        return [name for name, proc in self.procs.items() if proc.poll() is not None]
+
+    def command(self, scenario: Scenario, result_mode: str = "full", parquet_dir: Path | None = None) -> Command:
+        mode = parquet_args(self.writes_parquet, parquet_dir) or result_mode_args(result_mode)
+        client = str(dfd_binary("dfd_bench_client", self.profile))
+        return Command(
+            [*taskset(self.system), client, *scenario_args(scenario, self.data_root), *mode],
+            {**self.env, "DFD_WORKERS": ",".join(self.workers)},
+            DFD_DIR,
+        )
+
+    def explain_command(self, scenario: Scenario, target: Path, result_mode: str = "full") -> Command | None:
+        """An extra, unmeasured EXPLAIN ANALYZE run. None with the Parquet files: the plan is that of
+        `datafusion_distributed` up to its top node."""
+        if self.writes_parquet:
+            return None
+        command = self.command(scenario, result_mode)
+        return Command([*command.argv, "--explain-analyze", str(target)], command.env, command.cwd)
+
+    def log_mark(self) -> dict[Path, int]:
+        return logscan.mark(self._log(k) for k in range(1, self.parallelism + 1))
+
+    def log_metrics(self, mark: dict[Path, int]) -> dict:
+        return _index_metrics(logscan.text_since(mark))
+
+    def server_pids(self) -> dict[str, int]:
+        return {name: proc.pid for name, proc in self.procs.items()}
+
+    def shuffle_dirs(self) -> list[Path]:
+        """No shuffle files: what the tasks exchange goes over gRPC and is held in memory."""
+        return []
+
+
 def make_engine(variant: str, parallelism: int, *, layout: CpuLayout, data_root: Path,
                 log_dir: Path, profile: str):
     """The engine of a block (variant × P) on CPUs from `layout`. The reference (1 thread, 1 CPU)
@@ -654,6 +804,12 @@ def make_engine(variant: str, parallelism: int, *, layout: CpuLayout, data_root:
             parallelism, cpus_for(layout, parallelism), system=layout.system, profile=profile,
             data_root=data_root, log_dir=log_dir, variant_env=VARIANT_ENV[variant],
             delivery=VARIANT_DELIVERY.get(variant), parquet=variant in PARQUET_VARIANTS,
+        )
+    if variant in DFD_VARIANTS:
+        return DatafusionDistributedEngine(
+            parallelism, cpus_for(layout, parallelism), system=layout.system, profile=profile,
+            data_root=data_root, log_dir=log_dir, variant_env=DFD_VARIANTS[variant],
+            parquet=variant in PARQUET_VARIANTS,
         )
     if variant in SAIL_VARIANTS:
         return SailEngine(

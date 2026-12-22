@@ -1,0 +1,20 @@
+# Memory and disk trial of datafusion-distributed: the scenarios and the rules of parquet_memory.yaml
+# (the largest results, P = 1, 4 and 8) for both of its variants. Swap, the memory guard and the peak
+# PSS of every cell decide the skips of engines_compare.yaml. Run it after the RAM checklist:
+#   uv run python -m bench.orchestrator bench/conf/datafusion_distributed_memory.yaml \
+#       --swap-reset "sudo -n /usr/local/sbin/reset-swap"
+series: datafusion_distributed_memory
+scenarios:
+  - {op: overlap, pair: "7-8"}
+  - {op: overlap, pair: "8-7"}
+  - {op: nearest, pair: "8-7"}
+  - {op: subtract, pair: "5-1"}
+variants: [datafusion_distributed, datafusion_distributed_parquet]
+parallelism: [1, 4, 8]
+repeats: 1
+warmup: 1
+control_repeats: 1
+control_tolerance: 0.5
+settle_s: 3.0
+seed: 20261203
+result_mode: a

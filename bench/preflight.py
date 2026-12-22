@@ -1,8 +1,8 @@
 """Checks before the first measurement of a series: the CPU topology can be read, at least
 P = 1 and the control run (2 CPUs) fit outside the system core, taskset and pysail are present,
-swap is empty, the Ballista binaries exist and are fresh, and the engines run the same kernels:
-the native module of sail-genomics is a release build with the COITree variant of the Ballista
-binaries (of the polars-bio wheel), and both engines are built from the same pinned commit of
+swap is empty, the binaries of Ballista and datafusion-distributed exist and are fresh, and the
+engines run the same kernels: the native module of sail-genomics is a release build, all engines use
+the COITree variant of the polars-bio wheel and are built from the same pinned commit of
 genomics-interval-kernels (`git:<rev>`, never a local checkout). Every error aborts the series
 before the first measurement (exit code 2).
 A P larger than the CPU layout does not abort the series: preflight warns and the orchestrator
@@ -24,8 +24,8 @@ from bench import metrics
 from bench.config import PARQUET_VARIANTS, ConfigError, SeriesConfig
 from bench.cpus import SYSFS_CPU, CpuLayout, TopologyError, control_cpus, max_parallelism, read_layout
 from bench.engines import (
-    CONTROL_THREADS, POLARS_BIO_COITREES_VARIANT, ballista_build_info, require_ballista_binaries,
-    require_ballista_variant, uses_ballista,
+    CONTROL_THREADS, POLARS_BIO_COITREES_VARIANT, ballista_build_info, dfd_build_info,
+    require_ballista_binaries, require_ballista_variant, require_dfd_binaries, uses_ballista, uses_dfd,
 )
 
 
@@ -101,6 +101,8 @@ def sail_build_info() -> dict:
 KERNELS_MANIFESTS = {
     "bench_client": Path(__file__).resolve().parent.parent / "engines" / "ballista-genomics" / "Cargo.toml",
     "sail_genomics._native": Path(__file__).resolve().parent.parent / "engines" / "sail-genomics" / "native" / "Cargo.toml",
+    "dfd_bench_client":
+        Path(__file__).resolve().parent.parent / "engines" / "datafusion-distributed-genomics" / "Cargo.toml",
 }
 _KERNELS_REV = re.compile(r'genomics-interval-kernels = \{[^}\n]*rev = "([0-9a-f]{40})"')
 
@@ -114,45 +116,50 @@ def pinned_kernels(manifest: Path) -> str | None:
     return f"git:{match.group(1)}" if match else None
 
 
-def check_kernels(sail: dict | None, ballista: dict | None,
-                  pinned: dict[str, str | None] | None = None) -> None:
-    """The engines of a series run the same kernels: each one built from the pinned commit of
-    genomics-interval-kernels (`kernels_source` = `git:<rev>`), both from the same one; the
-    native module of sail-genomics built in release mode with the COITree variant of the Ballista
-    binaries (without Ballista in the series: of the polars-bio wheel). `pinned`: the
-    `git:<rev>` each engine's Cargo.toml pins (default: read from the submodules); a build of
-    another rev (e.g. a `[patch]` to another commit) is rejected too."""
+def check_kernels(infos: dict[str, dict | None], pinned: dict[str, str | None] | None = None) -> None:
+    """The engines of a series run the same kernels. `infos`: what each engine reports about its
+    build, under the names of KERNELS_MANIFESTS (None - an engine that is not in the series).
+
+    Each one is built from the pinned commit of genomics-interval-kernels (`kernels_source` =
+    `git:<rev>`), all of them from the same one, with the same COITree variant (that of the Ballista
+    binaries; without Ballista in the series: of the polars-bio wheel), and the native module of
+    sail-genomics in release mode. `pinned`: the `git:<rev>` each engine's Cargo.toml pins (default:
+    read from the submodules); a build of another rev (e.g. a `[patch]` to another commit) is
+    rejected too."""
     if pinned is None:
         pinned = {name: pinned_kernels(path) for name, path in KERNELS_MANIFESTS.items()}
-    for name, info in (("bench_client", ballista), ("sail_genomics._native", sail)):
-        if info is not None and not str(info.get("kernels_source", "")).startswith("git:"):
+    built = {name: info for name, info in infos.items() if info is not None}
+    for name, info in built.items():
+        source = info.get("kernels_source")
+        if not str(source or "").startswith("git:"):
             raise ConfigError(
-                f"{name} is built from {info.get('kernels_source')!r}, not from the pinned commit of "
+                f"{name} is built from {source!r}, not from the pinned commit of "
                 "genomics-interval-kernels (git:<rev>) - rebuild it without the local [patch]"
             )
         expected = pinned.get(name)
-        if info is not None and expected is not None and info.get("kernels_source") != expected:
-            raise ConfigError(
-                f"{name} is built from {info.get('kernels_source')}, its Cargo.toml pins {expected} - rebuild it"
-            )
-    if sail is None:
-        return
-    if sail.get("release") is not True:
+        if expected is not None and source != expected:
+            raise ConfigError(f"{name} is built from {source}, its Cargo.toml pins {expected} - rebuild it")
+    sail = built.get("sail_genomics._native")
+    if sail is not None and sail.get("release") is not True:
         raise ConfigError(
             "sail_genomics._native is a debug build - measurements need the release build of 'uv sync' "
             "([tool.maturin] profile = release in engines/sail-genomics)"
         )
-    expected = (ballista or {}).get("coitrees_variant") or POLARS_BIO_COITREES_VARIANT.get(platform.machine())
-    if expected is not None and sail.get("coitree_variant") != expected:
+    ballista = built.get("bench_client", {})
+    expected = ballista.get("coitrees_variant") or POLARS_BIO_COITREES_VARIANT.get(platform.machine())
+    for name, info in built.items():
+        # The key of the native module of sail-genomics is `coitree_variant`.
+        variant = info.get("coitrees_variant", info.get("coitree_variant"))
+        if expected is not None and variant != expected:
+            raise ConfigError(
+                f"{name} uses the COITree variant {variant!r}, the other engines {expected!r} - "
+                "rebuild it without RUSTFLAGS"
+            )
+    sources = {name: info["kernels_source"] for name, info in built.items()}
+    if len(set(sources.values())) > 1:
         raise ConfigError(
-            f"sail_genomics._native uses the COITree variant {sail.get('coitree_variant')!r}, the other "
-            f"engines {expected!r} - rebuild it without RUSTFLAGS"
-        )
-    if ballista is not None and sail.get("kernels_source") != ballista.get("kernels_source"):
-        raise ConfigError(
-            f"the engines run different kernels: bench_client {ballista.get('kernels_source')}, "
-            f"sail_genomics._native {sail.get('kernels_source')} - pin the same rev of "
-            "genomics-interval-kernels in both submodules"
+            f"the engines run different kernels: {', '.join(f'{n} {s}' for n, s in sources.items())} - pin the "
+            "same rev of genomics-interval-kernels in every submodule"
         )
 
 
@@ -166,7 +173,7 @@ def check_swap(used: int) -> None:
 
 
 def check_index_leftovers() -> None:
-    """Ballista's index directories left on the tmpfs by a series that was killed without
+    """Index directories (of Ballista or datafusion-distributed) left on the tmpfs by a series that was killed without
     cleanup (SIGKILL): a tmpfs is memory, so they would take it from every run of the series."""
     from bench import engines
 
@@ -177,7 +184,7 @@ def check_index_leftovers() -> None:
     if left:
         size = sum(metrics.dir_size(d) for d in left)
         raise ConfigError(
-            f"Ballista index directories left on {engines.INDEX_TMPFS} take {size // 2**20} MiB of "
+            f"index directories left on {engines.INDEX_TMPFS} take {size // 2**20} MiB of "
             f"memory: {', '.join(d.name for d in left)} - a killed series left them; remove them "
             f"(rm -r {engines.INDEX_TMPFS}/{engines.INDEX_DIR_PREFIX}*) when no series runs"
         )
@@ -259,13 +266,19 @@ def run(cfg: SeriesConfig, profile: str, layout: CpuLayout) -> list[int]:
     skipped = check_cpus(cfg, layout)
     check_swap(metrics.swap_used())
     check_tools(cfg.variants)
-    ballista = None
-    if uses_ballista(cfg.variants):
+    builds: dict[str, dict | None] = dict.fromkeys(KERNELS_MANIFESTS)
+    if uses_ballista(cfg.variants) or uses_dfd(cfg.variants):
         check_index_leftovers()
+    if uses_ballista(cfg.variants):
         require_ballista_binaries(profile)
         require_ballista_variant(profile)
-        ballista = ballista_build_info(profile)
-    check_kernels(sail_build_info() if uses_sail(cfg.variants) else None, ballista)
+        builds["bench_client"] = ballista_build_info(profile)
+    if uses_dfd(cfg.variants):
+        require_dfd_binaries(profile)
+        builds["dfd_bench_client"] = dfd_build_info(profile)
+    if uses_sail(cfg.variants):
+        builds["sail_genomics._native"] = sail_build_info()
+    check_kernels(builds)
     if PARQUET_VARIANTS & set(cfg.variants):
         check_output_dir(cfg.output_dir)
     if skipped:

@@ -741,6 +741,25 @@ def test_engine_versions_record_the_sail_build():
     assert "sail_genomics_build_info" not in orch.engine_versions("release", ballista=False)
 
 
+def test_engine_versions_record_the_dfd_build(tmp_path, monkeypatch):
+    """For a series with datafusion-distributed: the SHA-256 sums of its binaries and what the
+    measured client reports about its build."""
+    import hashlib
+
+    client = tmp_path / "target" / "release" / "dfd_bench_client"
+    client.parent.mkdir(parents=True)
+    client.write_text("#!/bin/sh\necho '{\"datafusion_distributed\": \"5.0.0\", \"datafusion\": \"55.2.0\"}'\n")
+    client.chmod(0o755)
+    (client.parent / "dfd_worker").write_bytes(b"worker")
+    monkeypatch.setattr(engines, "DFD_DIR", tmp_path)
+    versions = orch.engine_versions("release", ballista=False, dfd=True)
+    assert versions["datafusion_distributed"] == "5.0.0 (release)"
+    assert json.loads(versions["dfd_bench_client_version_info"])["datafusion"] == "55.2.0"
+    assert versions["dfd_worker_sha256"] == hashlib.sha256(b"worker").hexdigest()
+    assert versions["dfd_bench_client_sha256"] == hashlib.sha256(client.read_bytes()).hexdigest()
+    assert "datafusion_distributed" not in orch.engine_versions("release", ballista=False)
+
+
 def test_engine_versions_without_a_ballista_checkout(tmp_path, monkeypatch):
     """Uninitialized Ballista submodule (no Cargo.lock): a series without Ballista must start,
     and the Ballista versions are "unknown", not a FileNotFoundError."""

@@ -42,6 +42,7 @@ jobs:
         with:
           workspaces: |
             engines/ballista-genomics -> target
+            engines/datafusion-distributed-genomics -> target
             engines/sail-genomics/native -> target
           cache-on-failure: true
 
@@ -50,8 +51,12 @@ jobs:
         working-directory: engines/ballista-genomics
         run: cargo build --bins --locked
 
+      - name: Build datafusion-distributed binaries
+        working-directory: engines/datafusion-distributed-genomics
+        run: cargo build --bins --locked
+
       - name: Disk usage
-        run: df -h / && du -sh engines/ballista-genomics/target
+        run: df -h / && du -sh engines/*/target
 
       # uv 0.12.22 exactly (pyproject.toml accepts any 0.12.x from 0.12.22 on).
       - uses: astral-sh/setup-uv@v10.2.0

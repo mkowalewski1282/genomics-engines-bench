@@ -105,7 +105,7 @@ def test_ballista_binaries_and_variant_are_checked_for_every_ballista_variant(tm
     monkeypatch.setattr(preflight, "require_ballista_binaries", lambda profile: checked.append("binaries"))
     monkeypatch.setattr(preflight, "require_ballista_variant", lambda profile: checked.append("variant"))
     monkeypatch.setattr(preflight, "ballista_build_info", lambda profile: {"kernels_source": "git:abc"})
-    monkeypatch.setattr(preflight, "check_kernels", lambda sail, ballista: None)
+    monkeypatch.setattr(preflight, "check_kernels", lambda infos: None)
     cfg = parse({
         "series": "test", "scenarios": [{"op": "overlap", "pair": "1-2"}],
         "variants": [variant], "parallelism": [1], "seed": 1,
@@ -123,12 +123,20 @@ def test_preflight_requires_pyarrow_flight_for_the_python_receiver(monkeypatch):
 
 GOOD_SAIL = {"version": "0.1.0", "release": True, "coitree_variant": "avx", "kernels_source": "git:abc"}
 GOOD_BALLISTA = {"coitrees_variant": "avx", "kernels_source": "git:abc"}
-PINNED = {"bench_client": "git:abc", "sail_genomics._native": "git:abc"}
+GOOD_DFD = {"coitrees_variant": "avx", "kernels_source": "git:abc"}
+KERNELS_NAMES = {"ballista": "bench_client", "sail": "sail_genomics._native", "dfd": "dfd_bench_client"}
+PINNED = dict.fromkeys(KERNELS_NAMES.values(), "git:abc")
+
+
+def kernels(ballista=GOOD_BALLISTA, sail=GOOD_SAIL, dfd=GOOD_DFD) -> dict:
+    """What the engines of a series report about their builds; None - an engine not in the series."""
+    return {KERNELS_NAMES["ballista"]: ballista, KERNELS_NAMES["sail"]: sail, KERNELS_NAMES["dfd"]: dfd}
 
 
 def test_same_release_kernels_pass():
-    preflight.check_kernels(GOOD_SAIL, GOOD_BALLISTA, PINNED)
-    preflight.check_kernels(None, GOOD_BALLISTA, PINNED)
+    preflight.check_kernels(kernels(), PINNED)
+    preflight.check_kernels(kernels(sail=None, dfd=None), PINNED)
+    preflight.check_kernels(kernels(ballista=None), PINNED)
 
 
 @pytest.mark.parametrize("change, message", [
@@ -138,27 +146,59 @@ def test_same_release_kernels_pass():
 ])
 def test_preflight_rejects_debug_or_path_build(change, message):
     with pytest.raises(ConfigError, match=message):
-        preflight.check_kernels({**GOOD_SAIL, **change}, GOOD_BALLISTA, PINNED)
+        preflight.check_kernels(kernels(sail={**GOOD_SAIL, **change}), PINNED)
 
 
 def test_preflight_rejects_kernel_rev_mismatch():
     with pytest.raises(ConfigError, match="different kernels"):
-        preflight.check_kernels({**GOOD_SAIL, "kernels_source": "git:def"}, GOOD_BALLISTA, {})
+        preflight.check_kernels(kernels(sail={**GOOD_SAIL, "kernels_source": "git:def"}), {})
     with pytest.raises(ConfigError, match="pinned commit"):
-        preflight.check_kernels(GOOD_SAIL, {**GOOD_BALLISTA, "kernels_source": "path:/x"}, PINNED)
+        preflight.check_kernels(kernels(ballista={**GOOD_BALLISTA, "kernels_source": "path:/x"}), PINNED)
+
+
+@pytest.mark.parametrize("name", ["ballista", "sail", "dfd"])
+def test_kernels_of_three_engines_must_match(name):
+    """One engine on another rev than the other two: refused, with its name."""
+    good = {"ballista": GOOD_BALLISTA, "sail": GOOD_SAIL, "dfd": GOOD_DFD}[name]
+    other = kernels(**{name: {**good, "kernels_source": "git:def"}})
+    with pytest.raises(ConfigError, match=f"different kernels.*{KERNELS_NAMES[name]} git:def"):
+        preflight.check_kernels(other, {})
+
+
+def test_preflight_rejects_a_dfd_build_with_another_coitree():
+    with pytest.raises(ConfigError, match="dfd_bench_client uses the COITree variant 'basic'"):
+        preflight.check_kernels(kernels(dfd={**GOOD_DFD, "coitrees_variant": "basic"}), PINNED)
+
+
+@pytest.mark.parametrize("variant", ["datafusion_distributed", "datafusion_distributed_parquet"])
+def test_dfd_binaries_are_checked_for_every_dfd_variant(variant, tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setattr(preflight, "check_swap", lambda used: None)
+    monkeypatch.setattr(preflight, "check_tools", lambda variants: None)
+    monkeypatch.setattr(preflight, "check_output_dir", lambda path: None)
+    monkeypatch.setattr(preflight, "check_index_leftovers", lambda: seen.append("leftovers"))
+    monkeypatch.setattr(preflight, "require_dfd_binaries", lambda profile: seen.append(profile))
+    monkeypatch.setattr(preflight, "dfd_build_info", lambda profile: GOOD_DFD)
+    monkeypatch.setattr(preflight, "check_kernels", lambda infos: seen.append(infos))
+    cfg = parse({
+        "series": "test", "scenarios": [{"op": "overlap", "pair": "1-2"}],
+        "variants": [variant], "parallelism": [1], "seed": 1,
+    })
+    preflight.run(cfg, "debug", layout(tmp_path, [[0, 1], [2, 3], [4, 5]]))
+    assert seen == ["leftovers", "debug", kernels(ballista=None, sail=None)]
 
 
 def test_preflight_rejects_a_build_of_another_rev_than_the_pinned_one():
     """Both engines built from the same rev, but not the one their Cargo.toml pins (e.g. a
     `[patch]` to another commit): rejected."""
-    other = {"bench_client": "git:def", "sail_genomics._native": "git:def"}
+    other = dict.fromkeys(PINNED, "git:def")
     with pytest.raises(ConfigError, match="pins git:def"):
-        preflight.check_kernels(GOOD_SAIL, GOOD_BALLISTA, other)
+        preflight.check_kernels(kernels(), other)
 
 
-def test_both_submodules_pin_the_same_kernels_rev():
+def test_every_submodule_pins_the_same_kernels_rev():
     pins = {name: preflight.pinned_kernels(path) for name, path in preflight.KERNELS_MANIFESTS.items()}
-    assert len(set(pins.values())) == 1, pins
+    assert len(pins) == 3 and len(set(pins.values())) == 1, pins
     rev = next(iter(pins.values()))
     assert rev.startswith("git:") and len(rev) == 44, pins
 
@@ -169,13 +209,13 @@ def test_sail_build_is_checked_for_every_sail_variant(variant, tmp_path, monkeyp
     monkeypatch.setattr(preflight, "check_swap", lambda used: None)
     monkeypatch.setattr(preflight, "check_tools", lambda variants: None)
     monkeypatch.setattr(preflight, "sail_build_info", lambda: GOOD_SAIL)
-    monkeypatch.setattr(preflight, "check_kernels", lambda sail, ballista: seen.append((sail, ballista)))
+    monkeypatch.setattr(preflight, "check_kernels", lambda infos: seen.append(infos))
     cfg = parse({
         "series": "test", "scenarios": [{"op": "overlap", "pair": "1-2"}],
         "variants": [variant], "parallelism": [1], "seed": 1,
     })
     preflight.run(cfg, "debug", layout(tmp_path, [[0, 1], [2, 3], [4, 5]]))
-    assert seen == [(GOOD_SAIL, None)]
+    assert seen == [kernels(ballista=None, dfd=None)]
 
 
 def test_sail_build_info_reads_the_installed_module():
@@ -223,7 +263,7 @@ def test_output_dir_is_checked_only_for_parquet_variants(tmp_path, monkeypatch):
     monkeypatch.setattr(preflight, "check_output_dir", checked.append)
     monkeypatch.setattr(preflight, "check_swap", lambda used: None)
     monkeypatch.setattr(preflight, "check_tools", lambda variants: None)
-    monkeypatch.setattr(preflight, "check_kernels", lambda sail, ballista: None)
+    monkeypatch.setattr(preflight, "check_kernels", lambda infos: None)
     monkeypatch.setattr(preflight, "sail_build_info", lambda: None)
     small = layout(tmp_path, [[0, 1], [2, 3], [4, 5]])
     base = {"series": "s", "scenarios": [{"op": "merge", "dataset": 1}], "parallelism": [1], "seed": 1,
