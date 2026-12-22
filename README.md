@@ -694,6 +694,29 @@ guard stops it (`MemAvailable` below 300 MiB) or when it touches swap at all (an
 
 On a machine with more memory these cells fit; the rule (any swap invalidates a run) stays.
 
+### Compared with the memory measurement of polars-bio-bench
+
+[polars-bio-bench](https://github.com/biodatageeks/polars-bio-bench) measures memory differently,
+so its numbers and ours are not directly comparable:
+
+| | polars-bio-bench (`src/run-memory-profiler.py`) | this benchmark |
+|---|---|---|
+| Tool | `memory_profiler` (`mprof run`): RSS of the Python process sampled every 0.1 s, the peak is the largest sample | `VmHWM` (the exact peak of RSS) and PSS sampled every 0.5 s |
+| Processes | the one Python process (children not included) | every engine process and the client's process group, added up |
+| End of the operation | end to end: read Parquet, compute, write CSV - `polars_bio` with `.collect()` (the whole result in memory before the CSV), `polars_bio_streaming` with `sink_csv` | the row count (result mode A) or Parquet files, always streamed; no variant holds the result |
+| Pairs in the memory benchmarks | 1-2 and 8-7, synthetic data | the 31 scenarios, overlap 7-8 among them |
+
+In 8-7 polars-bio indexes ex-anno, the smaller input: our polars-bio overlap 8-7 at P = 1 takes about
+0.55-0.6 GiB of PSS, in line with the streaming figure of the polars-bio paper (about 560 MB). The
+large numbers come from cases polars-bio-bench does not measure for memory: overlap 7-8 (the index of
+the larger input and result batches of about 100 MiB), P above 1, and engines of several processes.
+A one-to-one check is to run this benchmark's polars-bio runner under the same `mprof` on 1-2 and
+8-7 (not done yet).
+
+**Open: memory needs further attention.** The split between the engine, our code and the scenario
+(below), the cross-check with `mprof` and the cells that do not fit on the validation machine are
+still to be studied.
+
 ### Not measured yet: the engine, our code and the scenario
 
 The numbers above are measured per process, not per component. How much of a run's memory is the
