@@ -308,7 +308,12 @@ schema; a file without a footer makes the run invalid; in the warm-up also the c
 rows read back), and removes the directory, also after a killed run. The preflight refuses an `output_dir` with files left by a
 killed series or with less than `OUTPUT_MIN_FREE_BYTES` free (`bench/preflight.py`), and warns when
 `/mnt/c` (WSL's disk grows there) is short of space. Smoke: `bench/conf/endpoints_smoke.yaml`;
-memory and disk trial: `bench/conf/parquet_memory.yaml`.
+memory and disk trial: `bench/conf/parquet_memory.yaml` (2026-12-22: Ballista and Sail fit every
+cell of the largest results at P = 1, 4, 8; 1.13 GiB of files per run at most, Dirty + Writeback
+up to about 0.4 GiB; polars-bio overlap 7-8 at P = 8 does not fit in 5 GB and is skipped). The size
+of the files depends on the order of the result rows, which the engines and polars-bio produce
+differently (overlap 7-8: polars-bio 838 MiB, the engines 1131 MiB - another indexed side;
+subtract 5-1: 143 against 455 MiB - another algorithm) with the same writer settings.
 
 The Sail variants (`SAIL_VARIANTS` and `VARIANT_DELIVERY` in `bench/config.py`) differ in
 arguments of the client runner (`bench/runners/sail_runner.py`), not in an environment:

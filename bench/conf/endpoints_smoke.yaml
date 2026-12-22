@@ -1,6 +1,8 @@
 # Smoke series of the write Parquet variants: every scenario of
 # engines_compare.yaml once, at P = 1 and 4, with its warm-up - the files' rows in every run and
-# the checksum of the rows read back in the warm-up must match the reference.
+# the checksum of the rows read back in the warm-up must match the reference. A correctness series:
+# one control run at each end of a block, a wide drift tolerance (a single control run varies by
+# 10-15%, which invalidated whole blocks of the smoke run of 2026-12-22).
 #   uv run python -m bench.orchestrator bench/conf/endpoints_smoke.yaml \
 #       --swap-reset "sudo -n /usr/local/sbin/reset-swap"
 series: endpoints_smoke
@@ -41,6 +43,7 @@ parallelism: [1, 4]
 repeats: 1
 warmup: 1
 control_repeats: 1
+control_tolerance: 0.5
 settle_s: 3.0
 seed: 20261203
 result_mode: a

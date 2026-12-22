@@ -416,6 +416,8 @@ def test_write_parquet_trial_configs_load(name):
     cfg = load(REPO / "bench" / "conf" / name)
     assert set(cfg.variants) == {"polars_bio_parquet", "ballista_parquet", "sail_parquet"}
     assert cfg.result_mode == "a" and cfg.warmup == 1 and cfg.repeats == 1
+    # Not timing series: one control run per end, whose noise must not invalidate whole blocks.
+    assert cfg.control_repeats == 1 and cfg.control_tolerance >= 0.5
     if name == "endpoints_smoke.yaml":
         engines = load(REPO / "bench" / "conf" / "engines_compare.yaml")
         assert [s.id for s in cfg.scenarios] == [s.id for s in engines.scenarios]
@@ -423,6 +425,9 @@ def test_write_parquet_trial_configs_load(name):
     else:
         assert [s.id for s in cfg.scenarios] == ["overlap/7-8", "overlap/8-7", "nearest/8-7", "subtract/5-1"]
         assert cfg.parallelism == (1, 4, 8)
+        overlap_7_8 = cfg.scenarios[0]
+        assert cfg.skip_reason(overlap_7_8, Block("polars_bio_parquet", 8))
+        assert not cfg.skip_reason(overlap_7_8, Block("polars_bio_parquet", 4))
 
 
 @pytest.mark.parametrize("name", ["engines_compare.yaml", "engines_compare_smoke.yaml", "engines_compare_memory.yaml"])
