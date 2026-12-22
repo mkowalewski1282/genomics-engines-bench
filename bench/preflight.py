@@ -184,13 +184,16 @@ def check_index_leftovers() -> None:
 
 
 #: Free space the output directory of the write Parquet variants needs before a series: the
-#: largest result (overlap 7-8 and 8-7, 307 M rows) takes 1.13 GiB of files per run (memory and disk
+#: largest result (overlap 7-8 and 8-7, 307 M rows) takes 1.11 GiB of files per run (memory and disk
 #: trial of 2026-12-22, bench/conf/parquet_memory.yaml); a run's files are removed after it, so
 #: this keeps a wide margin over twice that.
 OUTPUT_MIN_FREE_BYTES = 20 * 2**30
 #: Below this much free space on C: (WSL: the Linux disk is a growing file on C:, and a full C:
 #: stops WSL) a warning is printed.
 WINDOWS_C = Path("/mnt/c")
+WINDOWS_C_WARN_BYTES = 20 * 2**30
+
+
 #: The mount table: the filesystem of the output directory (no tmpfs - it is memory).
 MOUNTS = Path("/proc/mounts")
 
@@ -207,13 +210,14 @@ def _filesystem_type(path: Path) -> str | None:
         fields = line.split()
         if len(fields) < 3:
             continue
-        mountpoint = Path(fields[1].replace("\\040", " "))
+        # Spaces, tabs, newlines and backslashes are escaped as octal (\040, \011, \012, \134).
+        mountpoint = Path(re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), fields[1]))
         if real == mountpoint or mountpoint in real.parents:
             depth = len(mountpoint.parts)
-            if depth > best:
+            # `>=`: of several mounts on one mount point the last one of the table is visible.
+            if depth >= best:
                 best, kind = depth, fields[2]
     return kind
-WINDOWS_C_WARN_BYTES = 20 * 2**30
 
 
 def check_output_dir(path: Path) -> None:

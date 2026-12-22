@@ -1489,3 +1489,57 @@ def test_interrupted_series_removes_its_output(tmp_path, monkeypatch):
         run(tmp_path, cfg, factory=factory)
     assert [d for e in engines for d in e.parquet_dirs], "the block wrote before the interruption"
     assert not any((tmp_path / "bench_output").iterdir())
+
+
+def test_files_written_after_a_kill_are_removed_before_the_next_scenario(tmp_path):
+    """A task of a killed job may still write when its run's directory is gone: once the engine is
+    stopped, the series' output directory is cleared before the next scenario starts."""
+    from tests.bench import fake_parquet
+
+    late_files, seen = [], []
+
+    def args(variant, n, scenario):
+        if variant == "polars_bio_parquet":
+            return ["--rows", "3", *(["--sleep", "30"] if scenario.op == "overlap" else [])]
+        return ["--rows", "3", "--checksum", fake_parquet.checksum(scenario.op, 3)]
+
+    def customize(engine):
+        engine.writes_parquet = engine.variant == "polars_bio_parquet"
+        if not engine.writes_parquet:
+            return
+        stop, command = engine.stop, engine.command
+
+        def late_stop(grace_s=None):
+            stop(grace_s)
+            if grace_s is not None and engine.parquet_dirs:  # the hard stop after a killed run
+                late = engine.parquet_dirs[-1].parent / "late-part-0.parquet"
+                late.write_bytes(b"PAR1")
+                late_files.append(late)
+
+        def checking_command(scenario, result_mode="full", parquet_dir=None):
+            seen.append([f.exists() for f in late_files])
+            return command(scenario, result_mode, parquet_dir=parquet_dir)
+
+        engine.stop, engine.command = late_stop, checking_command
+
+    cfg = config(variants=["polars_bio_parquet"], result_mode="a", timeout_s=2, repeats=1,
+                 output_dir=str(tmp_path / "bench_output"))
+    run(tmp_path, cfg, factory=make_factory(args, customize))
+    assert late_files, "the overlap run was killed and its engine stopped hard"
+    after_kill = [s for s in seen if s]
+    assert after_kill and not any(any(s) for s in after_kill), "a late file was still there at the next run"
+
+
+
+def test_a_file_check_that_cannot_start_invalidates_only_its_run(tmp_path, monkeypatch):
+    """An OSError starting the reader process (no memory, the environment changed) makes the run
+    invalid; the series goes on."""
+    def broken(op, directory, *, checksum):
+        raise OSError("cannot start the reader")
+
+    monkeypatch.setattr(orch.parquet_out, "inspect", broken)
+    cfg, factory, _ = parquet_setup(tmp_path, lambda scenario: ["--rows", "3"])
+    summary = run(tmp_path, cfg, factory=factory)
+    rows = parquet_rows(summary)
+    assert rows.height == 3 and not rows["valid"].any()
+    assert all("Parquet files not checked: OSError" in r for r in rows["invalid_reason"].to_list())

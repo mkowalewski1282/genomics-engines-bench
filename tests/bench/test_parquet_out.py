@@ -81,3 +81,13 @@ def test_inspect_fails_on_a_file_without_its_footer(tmp_path):
     (tmp_path / "part-broken-0.parquet").write_bytes(b"PAR1 no footer")
     with pytest.raises(ValueError, match="part-broken-0.parquet|Parquet"):
         parquet_out.inspect("subtract", tmp_path, checksum=False)
+
+
+def test_inspect_names_a_reader_killed_by_a_signal(tmp_path, monkeypatch):
+    """A reader process killed (e.g. by the OOM killer) is not reported as broken files."""
+    import subprocess
+
+    monkeypatch.setattr(parquet_out.subprocess, "run",
+                        lambda *a, **k: subprocess.CompletedProcess(a, -9, stdout="", stderr=""))
+    with pytest.raises(ValueError, match="killed by signal 9"):
+        parquet_out.inspect("subtract", tmp_path, checksum=True)

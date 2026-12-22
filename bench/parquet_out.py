@@ -110,6 +110,9 @@ def inspect(op: str, directory: Path, *, checksum: bool) -> dict:
     (`checksum` None unless asked for). ValueError with the reason when a file cannot be read."""
     command = [sys.executable, "-m", "bench.parquet_out", op, str(directory), *(["--checksum"] if checksum else [])]
     result = subprocess.run(command, capture_output=True, text=True, cwd=REPO)
+    if result.returncode < 0:
+        # Not the files: the reader itself (e.g. the OOM killer next to an engine's processes).
+        raise ValueError(f"the reader was killed by signal {-result.returncode}")
     if result.returncode != 0:
         lines = [line for line in result.stderr.splitlines() if line.strip()]
         raise ValueError(lines[-1] if lines else f"exit code {result.returncode}")

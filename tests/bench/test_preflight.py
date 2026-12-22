@@ -22,6 +22,15 @@ def layout(tmp_path, cores):
     return read_layout(make(tmp_path, cores), affinity={t for core in cores for t in core})
 
 
+@pytest.fixture(autouse=True)
+def disk_mounts(tmp_path_factory, monkeypatch):
+    """Every test sees a mount table with one ext4 root: the checks do not depend on whether /tmp
+    of the machine running the tests is a tmpfs."""
+    mounts = tmp_path_factory.mktemp("mounts") / "mounts"
+    mounts.write_text("/dev/sdd / ext4 rw 0 0\n")
+    monkeypatch.setattr(preflight, "MOUNTS", mounts)
+
+
 def test_check_cpus_returns_skipped_parallelism(tmp_path):
     """3 SMT cores: system core + 4 CPUs, so P = 8 is skipped and the rest fits."""
     small = layout(tmp_path, [[0, 1], [2, 3], [4, 5]])
@@ -236,3 +245,26 @@ def test_preflight_refuses_an_output_dir_on_a_tmpfs(tmp_path, monkeypatch):
     with pytest.raises(ConfigError, match="tmpfs"):
         preflight.check_output_dir(tmp_path / "link" / "bench_output")
     preflight.check_output_dir(tmp_path / "disk" / "bench_output")
+
+
+def test_the_last_mount_on_a_mount_point_is_the_visible_one(tmp_path, monkeypatch):
+    """A tmpfs mounted over an ext4 directory hides it: the later entry of the table counts."""
+    target = tmp_path / "over"
+    target.mkdir()
+    mounts = tmp_path / "mounts"
+    mounts.write_text(f"/dev/sdd / ext4 rw 0 0\n/dev/sde {target} ext4 rw 0 0\ntmpfs {target} tmpfs rw 0 0\n")
+    monkeypatch.setattr(preflight, "MOUNTS", mounts)
+    with pytest.raises(ConfigError, match="tmpfs"):
+        preflight.check_output_dir(target / "bench_output")
+
+
+def test_escaped_mount_points_are_matched(tmp_path, monkeypatch):
+    """The mount table escapes spaces, tabs, newlines and backslashes as octal (\\040, \\011, \\012, \\134)."""
+    target = tmp_path / "a\tb c"
+    target.mkdir()
+    escaped = str(target).replace("\t", "\\011").replace(" ", "\\040")
+    mounts = tmp_path / "mounts"
+    mounts.write_text(f"/dev/sdd / ext4 rw 0 0\ntmpfs {escaped} tmpfs rw 0 0\n")
+    monkeypatch.setattr(preflight, "MOUNTS", mounts)
+    with pytest.raises(ConfigError, match="tmpfs"):
+        preflight.check_output_dir(target / "bench_output")

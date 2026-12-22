@@ -91,7 +91,7 @@ skip:
   - {variant: polars_bio, scenario: overlap/7-8, parallelism: 8,
      reason: "memory trial of index_once: swapped out 7.3·10^2 MB and hit the memory guard at P = 8 on 5 GB"}
   - {variant: polars_bio_parquet, scenario: overlap/7-8, parallelism: 8,
-     reason: "memory trial of 2026-12-22 (parquet_memory): memory guard (MemAvailable 219-294 MiB) and 1.6 GB swapped out at P = 8 on 5 GB"}
+     reason: "memory trial of 2026-12-22 (parquet_memory): memory guard (MemAvailable 219-294 MiB) and 1.64 GiB swapped out at P = 8 on 5 GB"}
   - {variant: sail_right, op: nearest, reason: "sail_right differs from sail only for overlap"}
   - {variant: sail_right, op: coverage, reason: "sail_right differs from sail only for overlap"}
   - {variant: sail_right, op: subtract, reason: "sail_right differs from sail only for overlap"}

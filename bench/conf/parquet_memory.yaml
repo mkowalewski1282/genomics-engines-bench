@@ -5,9 +5,9 @@
 # asks for (bench/preflight.py, OUTPUT_MIN_FREE_BYTES). Not a timing series: one control run at
 # each end of a block, so the drift tolerance is wide (a single control run varies by 10-15%).
 # Trial of 2026-12-22 (20261222-121536, 5 GB, VS Code closed): Ballista and Sail fit every cell
-# without swap (peak PSS up to 0.8 and 1.5 GiB); the largest result is 1.13 GiB of files
+# without swap (peak PSS up to 0.8 and 1.5 GiB); the largest result is 1.11 GiB of files
 # (overlap 7-8, 8-7), the peak of Dirty + Writeback about 0.4 GiB, `sync` 0.3-5 s; polars-bio
-# overlap 7-8 at P = 8 hit the memory guard and swapped out 1.6 GB (skipped below, as in
+# overlap 7-8 at P = 8 hit the memory guard and swapped out 1.64 GiB (skipped below, as in
 # engines_compare), at P = 4 it swapped out 0.8 MB once. Run it after the RAM checklist:
 #   uv run python -m bench.orchestrator bench/conf/parquet_memory.yaml \
 #       --swap-reset "sudo -n /usr/local/sbin/reset-swap"
@@ -28,4 +28,4 @@ seed: 20261203
 result_mode: a
 skip:
   - {variant: polars_bio_parquet, scenario: overlap/7-8, parallelism: 8,
-     reason: "memory trial of 2026-12-22: memory guard (MemAvailable 219-294 MiB) and 1.6 GB swapped out at P = 8 on 5 GB"}
+     reason: "memory trial of 2026-12-22: memory guard (MemAvailable 219-294 MiB) and 1.64 GiB swapped out at P = 8 on 5 GB"}

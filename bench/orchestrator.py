@@ -577,6 +577,8 @@ class _Series:
                     report["checksum"] = info["checksum"]
             except ValueError as e:  # a file without its footer (a killed engine process)
                 file_reason = f"Parquet files unreadable: {e}"
+            except OSError as e:  # the reader process could not start: this run only is invalid
+                file_reason = f"Parquet files not checked: {type(e).__name__}: {e}"
         reasons = invalid_reasons(
             returncode=outcome.returncode, killed=outcome.killed, report=report,
             report_error=report_error, expected=expected, pswpout_delta=swap_delta,
