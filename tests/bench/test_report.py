@@ -124,6 +124,7 @@ def test_summary_names_the_endpoint_of_every_variant(tmp_path):
         "min_s": [0.1, 0.2], "max_s": [0.1, 0.2], "speedup_self": [1.0, 1.0],
         "speedup_vs_polars_bio_1": [1.0, 1.0], "missing_reason": [None, None],
         "peak_rss_sum_mib": [100.0, 200.0], "peak_pss_sum_mib": [None, 150.0],
+        "median_disk_s": [None, None], "output_mib": [None, None], "peak_dirty_writeback_mib": [None, None],
     })
     text = _markdown(summary)
     assert "| variant | endpoint | P |" in text
@@ -176,3 +177,42 @@ def test_pss_median_uses_only_runs_long_enough_to_be_sampled():
     assert report.summarize(frame(rows)).row(0, named=True)["peak_pss_sum_mib"] == 1000.0
     short = [row(rep=i + 1, peak_pss_sum=1 * mib, pss_samples=1) for i in range(3)]
     assert report.summarize(frame(short)).row(0, named=True)["peak_pss_sum_mib"] is None
+
+
+def test_parquet_variants_are_compared_with_polars_bio_parquet():
+    """The write Parquet variants are compared within their endpoint: with polars_bio_parquet at
+    P = 1, not with polars_bio (which only counts rows)."""
+    rows = [
+        row(t_total_s=1.0),
+        row(variant="polars_bio_parquet", t_total_s=4.0),
+        row(variant="ballista_parquet", parallelism=2, t_total_s=2.0),
+        row(variant="ballista", parallelism=2, t_total_s=0.5),
+    ]
+    s = report.summarize(frame(rows))
+    assert cell(s, "ballista_parquet", 2)["speedup_vs_polars_bio_1"] == 2.0
+    assert cell(s, "ballista", 2)["speedup_vs_polars_bio_1"] == 2.0
+    assert cell(s, "polars_bio_parquet", 1)["speedup_vs_polars_bio_1"] == 1.0
+
+
+def test_disk_time_is_close_time_plus_sync():
+    rows = [
+        row(variant="sail_parquet", rep=i + 1, t_total_s=t, sync_s=s_, output_bytes=b, peak_dirty_writeback=d)
+        for i, (t, s_, b, d) in enumerate([(1.0, 0.5, 2**20, 2**21), (2.0, 1.0, 3 * 2**20, 2**21), (3.0, 0.0, 2**20, 2**22)])
+    ]
+    c = cell(report.summarize(frame(rows)), "sail_parquet", 1)
+    assert c["median_s"] == 2.0
+    assert c["median_disk_s"] == 3.0
+    assert c["output_mib"] == 1.0
+    assert c["peak_dirty_writeback_mib"] == 2.0
+    md = report._markdown(report.summarize(frame(rows)))
+    assert "to disk [s]" in md and "| 3.000 |" in md
+
+
+def test_series_without_parquet_columns_still_reports(tmp_path):
+    """Series measured before the write Parquet variants load with the new columns null."""
+    old = frame([row()]).drop(report.PARQUET_COLUMNS)
+    old.write_parquet(tmp_path / "runs.parquet")
+    df = report.load_runs(tmp_path)
+    assert df.schema == pl.Schema(SCHEMA)
+    c = cell(report.summarize(df), "polars_bio", 1)
+    assert c["median_disk_s"] is None and c["output_mib"] is None

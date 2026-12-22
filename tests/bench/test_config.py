@@ -390,25 +390,39 @@ def test_sail_variants_choose_the_indexed_side_in_the_client():
 
 
 def test_engines_compare_config_loads():
-    """The engines comparison series: the 31 scenarios of result_delivery in the same order, the
-    six variants at P = 1, 2, 4, 8 in result mode A; polars-bio overlap 7-8 at P = 8 skipped
-    (memory)."""
+    """The engines comparison series: the 31 scenarios of result_delivery in the same order, two
+    endpoints - the row count (result mode A) and the result written to Parquet files - at P = 1,
+    2, 4, 8; the delivery variants are left to result_delivery.yaml; polars-bio overlap 7-8 at
+    P = 8 skipped (memory) in both endpoints."""
     cfg = load(REPO / "bench" / "conf" / "engines_compare.yaml")
     delivery = load(REPO / "bench" / "conf" / "result_delivery.yaml")
     assert [s.id for s in cfg.scenarios] == [s.id for s in delivery.scenarios] and len(cfg.scenarios) == 31
     assert cfg.variants == (
-        "polars_bio", "ballista", "sail", "sail_right", "ballista_flight_py", "ballista_flight_rs", "sail_stream_py",
-        "sail_flight_py",
+        "polars_bio", "ballista", "sail", "sail_right", "polars_bio_parquet", "ballista_parquet", "sail_parquet",
     )
-    # Both endpoints: computation and delivery to a Python and to a Rust client.
-    assert {VARIANT_ENDPOINT[v] for v in cfg.variants} == {
-        "compute, in-process Python", "compute", "deliver to Python", "deliver to Rust",
-    }
+    assert {VARIANT_ENDPOINT[v] for v in cfg.variants} == {"compute, in-process Python", "compute", "write Parquet"}
     assert cfg.parallelism == (1, 2, 4, 8)
     assert cfg.result_mode == "a" and cfg.warmup >= 1 and cfg.repeats == 5 and cfg.settle_s == 3.0
     overlap_7_8 = next(s for s in cfg.scenarios if s.id == "overlap/7-8")
     assert cfg.skip_reason(overlap_7_8, Block("polars_bio", 8))
+    assert cfg.skip_reason(overlap_7_8, Block("polars_bio_parquet", 8))
     assert not cfg.skip_reason(overlap_7_8, Block("sail", 8))
+
+
+@pytest.mark.parametrize("name", ["endpoints_smoke.yaml", "parquet_memory.yaml"])
+def test_write_parquet_trial_configs_load(name):
+    """The smoke series of the write Parquet variants (every scenario, P = 1 and 4) and their
+    memory and disk trial (the largest results, P = 1, 4, 8)."""
+    cfg = load(REPO / "bench" / "conf" / name)
+    assert set(cfg.variants) == {"polars_bio_parquet", "ballista_parquet", "sail_parquet"}
+    assert cfg.result_mode == "a" and cfg.warmup == 1 and cfg.repeats == 1
+    if name == "endpoints_smoke.yaml":
+        engines = load(REPO / "bench" / "conf" / "engines_compare.yaml")
+        assert [s.id for s in cfg.scenarios] == [s.id for s in engines.scenarios]
+        assert cfg.parallelism == (1, 4)
+    else:
+        assert [s.id for s in cfg.scenarios] == ["overlap/7-8", "overlap/8-7", "nearest/8-7", "subtract/5-1"]
+        assert cfg.parallelism == (1, 4, 8)
 
 
 @pytest.mark.parametrize("name", ["engines_compare.yaml", "engines_compare_smoke.yaml", "engines_compare_memory.yaml"])

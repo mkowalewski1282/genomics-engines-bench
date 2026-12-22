@@ -171,3 +171,19 @@ def test_result_mode_a_report_is_valid_for_the_harness(mode, parquet_dirs, parqu
     got = parse_report(r.stdout, mode)
     assert got["rows"] == sum(parquet_expected["overlap"].values())
     assert got["checksum"] == (None if mode == "count" else expected_checksum("overlap", parquet_expected))
+
+
+@pytest.mark.parametrize("op", OPS)
+def test_parquet_mode_report(op, parquet_dirs, parquet_expected, tmp_path):
+    """bench_client --result-mode parquet: the rows of the tasks, no checksum (the files carry the
+    result: their checksum read back is the oracle's), the time of `sync` after the clock."""
+    from bench import parquet_out
+
+    out = tmp_path / "out"
+    out.mkdir()
+    got = report(run_client([*scenario_args(op, *parquet_dirs), "--result-mode", "parquet", "--parquet-dir", str(out)]))
+    assert set(got) == PROTOCOL_KEYS
+    assert got["rows"] == sum(parquet_expected[op].values()) == parquet_out.footer_stats(out).rows
+    assert got["checksum"] is None
+    assert parquet_out.file_checksum(op, out) == expected_checksum(op, parquet_expected)
+    assert got["extra"]["result_mode"] == "parquet" and got["extra"]["sync_s"] >= 0

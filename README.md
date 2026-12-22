@@ -261,8 +261,10 @@ uv run python -m bench.report bench/results/result_delivery/<timestamp>
 
 `bench/conf/engines_compare.yaml` runs the 31 scenarios of the index-once series with
 polars-bio, Ballista and Sail, both engines on the same kernels, at P = 1, 2, 4, 8 in result
-mode A, with two endpoints of the measurement (`VARIANT_ENDPOINT` in `bench/config.py`, the
-`endpoint` column of `summary.md`):
+mode A, with two endpoints of the measurement (since 2026-12-21): `compute` (the row count) and
+`write Parquet`. The delivery endpoints are measured by `bench/conf/result_delivery.yaml` and
+by series that name their variants (`VARIANT_ENDPOINT` in `bench/config.py`, the `endpoint`
+column of `summary.md`):
 
 | Endpoint | Variants | Where the clock stops | What the client has after the run |
 |---|---|---|---|
@@ -270,6 +272,7 @@ mode A, with two endpoints of the measurement (`VARIANT_ENDPOINT` in `bench/conf
 | deliver to Python | `ballista_flight_py`, `sail_flight_py`, `sail_stream_py` | the last row of the result has reached the Python client process | the row count (checksum in the warm-up); every row passed through the client and was released |
 | deliver to Rust | `ballista_flight_rs` | the last row has reached bench_client's Rust receiver | as above, in Rust |
 | both, in-process | `polars_bio` | the last result batch has passed through the runner's Python process | as above: polars-bio computes in the client's own process, so its batches reach Python without a copy |
+| write Parquet | `polars_bio_parquet`, `ballista_parquet`, `sail_parquet` | every result file is closed (footer written; its pages may still be in the page cache) | Parquet files with every row of the result, in a directory of its own per run; the program holds nothing of the result; the runner reports the rows. `sync` right after the clock gives the time to the disk (`sync_s`; `to disk` in `summary.md`) |
 
 No variant keeps the result after the run: the result of the largest scenarios (overlap 7-8 and
 8-7: 307 M rows, about 10 GB) does not fit in the memory of the validation machine. The
@@ -284,6 +287,28 @@ and sorting the hits for every probe row: the same results, subtract faster in b
 subtract scenarios by 10-40%). Subtract times of series before it are not comparable with later
 ones.
 
+**Write Parquet.** Every task of Ballista and Sail writes its part of the result to its own file
+`part-<task>-<partition>.parquet` with the node of genomics-interval-kernels (`ResultParquetExec`:
+the Parquet writer of arrow-rs, fed the result batches as they come, the file closed before the
+task returns its summary row); polars-bio writes through DataFusion's writer (`write_parquet` of
+the DataFrame it returns), at least P files in parallel. The settings are the same in all three:
+snappy, row groups of 1,048,576 rows, dictionary encoding, DataFusion's page and statistics
+defaults, the Arrow schema kept in the file's metadata (settings trial of 2026-12-21: zstd(1) gave
+files only 11% smaller, uncompressed 5% larger than snappy). The library is the same (`parquet`
+of arrow-rs), in version 59.3.2 in the engines and 58.1.0 in polars-bio (datafusion-python 53).
+One difference stays: DataFusion's writer encodes the columns of a file in parallel
+(`allow_single_file_parallelism`, its default, which polars-bio's `write_parquet` does not let
+the caller change), within the P CPUs of the run, while a task of Ballista or Sail encodes its
+file on its own thread. The files go to `output_dir` (configuration key, default
+`~/bench_output`; outside the repository, never on a tmpfs): the orchestrator gives every run an
+empty directory of its own (`<output_dir>/<series>-<time>/run-NNNNN`), reads the footers after
+the clock (rows - they must equal the runner's -, files, bytes, the Parquet schema; a file without
+a footer makes the run invalid), in the warm-up reads the files back for the checksum, and removes
+the directory, also after a killed run. The preflight refuses an `output_dir` with files left by a
+killed series or with less than `OUTPUT_MIN_FREE_BYTES` free (`bench/preflight.py`), and warns when
+`/mnt/c` (WSL's disk grows there) is short of space. Smoke: `bench/conf/endpoints_smoke.yaml`;
+memory and disk trial: `bench/conf/parquet_memory.yaml`.
+
 The Sail variants (`SAIL_VARIANTS` and `VARIANT_DELIVERY` in `bench/config.py`) differ in
 arguments of the client runner (`bench/runners/sail_runner.py`), not in an environment:
 
@@ -294,11 +319,13 @@ arguments of the client runner (`bench/runners/sail_runner.py`), not in an envir
 | `sail_stream_py` | as `sail` | every row streamed to the runner over Spark Connect (`--stream`): counted, in the warm-up checksummed, table by table | `ballista_flight_py` |
 | `sail_flight_py` | as `sail` | every row sent by the tasks over Arrow Flight to the runner's receiver (`--flight`; the transport of genomics-interval-kernels and the receiver of `ballista_flight_py`): counted, in the warm-up checksummed, batch by batch; Sail gets one summary row per task | `ballista_flight_py` |
 
-The series has `polars_bio`, `ballista`, `sail`, `sail_right`, `ballista_flight_py`,
-`ballista_flight_rs`, `sail_stream_py` and `sail_flight_py`: `ballista` against `sail` compares
-two engines computing with the same kernels; `ballista_flight_py` against `sail_flight_py`
-compares "compute and deliver every row to Python" with the same transport, and `sail_stream_py`
-shows Sail's own delivery (Spark Connect). About 6000 runs, 10-12 hours; `--variants a,b,...`
+The series has `polars_bio`, `ballista`, `sail`, `sail_right`, `polars_bio_parquet`,
+`ballista_parquet` and `sail_parquet`: `ballista` against `sail` compares two engines computing
+with the same kernels, the write Parquet variants the same engines writing the whole result with
+the same writer. (Until 2026-12-21 the series had the delivery variants instead of the write
+Parquet ones: `ballista_flight_py` against `sail_flight_py` compares "compute and deliver every
+row to Python" with the same transport, and `sail_stream_py` shows Sail's own delivery over Spark
+Connect.) About 5000 runs, 9-11 hours; `--variants a,b,...`
 runs a part of a series (recorded in its `env.json`). Before it,
 `bench/conf/engines_compare_smoke.yaml` (every variant, three scenarios, P = 1 and 4, about 10
 minutes) checks that every run is valid. Both follow the
@@ -308,6 +335,7 @@ minutes) checks that every run is valid. Both follow the
 cd engines/ballista-genomics && CARGO_BUILD_JOBS=1 cargo build --release --bins && cd ../..
 CARGO_BUILD_JOBS=1 uv sync --locked
 uv run python -m bench.orchestrator bench/conf/engines_compare_smoke.yaml
+uv run python -m bench.orchestrator bench/conf/endpoints_smoke.yaml
 uv run python -m bench.orchestrator bench/conf/engines_compare.yaml
 uv run python -m bench.report bench/results/engines_compare/<timestamp>
 ```
@@ -468,12 +496,12 @@ in Windows (and limit memory with `memory=` in `.wslconfig`); on native Linux ru
 `bench.report` writes one section per scenario (`## <op> <pair>`, or `## merge <dataset>`) with a
 table:
 
-| variant | endpoint | P | n valid | median [s] | min [s] | max [s] | speedup (self) | speedup vs polars-bio P=1 | peak RSS sum [MiB] | peak PSS sum [MiB] | note |
-|---|---|---|---|---|---|---|---|---|---|---|---|
-| polars_bio | compute, in-process Python | 1 | 1 | 1.084 | 1.084 | 1.084 | 1.00 | 1.00 | 461 | 449 |  |
-| ballista | compute | 1 | 1 | 1.068 | 1.068 | 1.068 | 1.00 | 1.01 | 382 | 342 |  |
-| ballista | compute | 4 | 1 | 0.583 | 0.583 | 0.583 | 1.83 | 1.86 | 789 | 303 |  |
-| sail | compute | 4 | 1 | 0.565 | 0.565 | 0.565 | - | 1.92 | 784 | 691 |  |
+| variant | endpoint | P | n valid | median [s] | min [s] | max [s] | speedup (self) | speedup vs polars-bio P=1 | peak RSS sum [MiB] | peak PSS sum [MiB] | to disk [s] | files [MiB] | Dirty+Writeback [MiB] | note |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| polars_bio | compute, in-process Python | 1 | 1 | 1.084 | 1.084 | 1.084 | 1.00 | 1.00 | 461 | 449 | - | - | - |  |
+| ballista | compute | 1 | 1 | 1.068 | 1.068 | 1.068 | 1.00 | 1.01 | 382 | 342 | - | - | - |  |
+| ballista | compute | 4 | 1 | 0.583 | 0.583 | 0.583 | 1.83 | 1.86 | 789 | 303 | - | - | - |  |
+| sail | compute | 4 | 1 | 0.565 | 0.565 | 0.565 | - | 1.92 | 784 | 691 | - | - | - |  |
 
 The rows above are abridged from a smoke series (nearest 3-7, one run per cell, 2026-12-11; the
 other variants and P values are left out). They only show the shape of the table and are not
@@ -492,7 +520,11 @@ PSS once.
 - `median`, `min`, `max`: `t_total_s` in seconds over the valid runs.
 - `speedup (self)`: the engine's median at P = 1 divided by its median at this P.
 - `speedup vs polars-bio P=1`: the single-threaded polars-bio median divided by this row's median.
-  Below 1.00 means slower than one polars-bio thread.
+  Below 1.00 means slower than one polars-bio thread. The write Parquet variants are compared with
+  `polars_bio_parquet` at P = 1, the others with `polars_bio`.
+- `to disk`, `files`, `Dirty+Writeback` (write Parquet only): medians over the valid runs of
+  `t_total_s + sync_s` (the time until the files are on the disk), of the size of the result
+  files in MiB, and of the peak of the system's `Dirty + Writeback` in MiB (below).
 - `peak RSS sum`, `peak PSS sum`: medians over the valid runs of `peak_rss_sum` and
   `peak_pss_sum` in MiB (see [How to read the memory numbers](#how-to-read-the-memory-numbers)).
   The PSS median takes only runs with at least 3 samples (1 s or longer): a shorter run has only
@@ -537,6 +569,12 @@ the scheduler and the executors; Sail: the server) and for the runner.
   measure includes memory that no process maps: the page cache of the input files read and the
   part of an index file in `/dev/shm` not mapped yet use the machine's memory (`MemTotal -
   MemAvailable`) without belonging to a process.
+- **Dirty + Writeback** (`peak_dirty_writeback`, `base_dirty_writeback`; write Parquet): the
+  file data written by the programs and not yet on the disk (`Dirty`), or being written
+  (`Writeback`), from `/proc/meminfo`, sampled with PSS. It takes memory but belongs to no
+  process, so neither RSS nor PSS shows what writing the result costs; Linux holds only a share of
+  the free memory as dirty data and then makes the writers wait for the disk, so on a machine with
+  more memory held by the engine the writes are held back earlier.
 
 ## Known limitations
 

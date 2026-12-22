@@ -23,7 +23,7 @@ import yaml
 
 from bench import metrics, preflight
 from bench import orchestrator as orch
-from bench.config import VARIANTS, parse
+from bench.config import PARQUET_VARIANTS, VARIANTS, parse
 from bench.cpus import control_cpus, cpus_for, read_layout, uses_smt
 from bench.data.datasets import DATASETS
 from bench.engines import CONTROL_VARIANT, REFERENCE_VARIANT
@@ -47,6 +47,7 @@ def series(data_root, tmp_path_factory):
         "series": "integration", "scenarios": SCENARIOS, "variants": list(VARIANTS),
         "parallelism": [1, 2], "repeats": 1, "warmup": 1, "seed": 1, "control_tolerance": 100.0,
         "control": {"op": "overlap", "pair": "1-2"}, "control_repeats": 1,
+        "output_dir": str(tmp_path_factory.mktemp("output")),
     })
     summary = orch.run_series(
         cfg, data_root=data_root, results_dir=tmp_path_factory.mktemp("results"),
@@ -58,10 +59,10 @@ def series(data_root, tmp_path_factory):
 @pytest.mark.parallelism(2)
 def test_every_planned_run_is_recorded(series):
     summary, df = series
-    # reference: 5 scenarios (the overlap/1-2 control is among them); blocks: polars-bio, the
-    # five Ballista variants and the four Sail variants at P = 1 and 2, each with 2 control
-    # runs, a warm-up of the 5 scenarios (validating the checksum) and 5 measured runs
-    assert df.height == 5 + 20 * (2 + 5 + 5)
+    # reference: 5 scenarios (the overlap/1-2 control is among them); blocks: every variant
+    # (polars-bio, the Ballista and Sail variants, the write Parquet variants) at P = 1 and 2, each
+    # with 2 control runs, a warm-up of the 5 scenarios (validating the checksum) and 5 measured runs
+    assert df.height == 5 + 2 * len(VARIANTS) * (2 + 5 + 5)
     assert summary.rows == df.height and not summary.failures
 
 
@@ -84,6 +85,8 @@ def test_rows_record_parallelism_cpus_and_smt(series):
         ("ballista_flight_py", 2), ("ballista_flight_rs", 1), ("ballista_flight_rs", 2),
         ("sail", 1), ("sail", 2), ("sail_right", 1), ("sail_right", 2),
         ("sail_stream_py", 1), ("sail_stream_py", 2), ("sail_flight_py", 1), ("sail_flight_py", 2),
+        ("polars_bio_parquet", 1), ("polars_bio_parquet", 2), ("ballista_parquet", 1), ("ballista_parquet", 2),
+        ("sail_parquet", 1), ("sail_parquet", 2),
     }
     for row in df.iter_rows(named=True):
         if row["variant"] == CONTROL_VARIANT:
@@ -109,6 +112,8 @@ def test_partitions_follow_variant_and_parallelism(series):
         ("ballista_right", 1): {2}, ("ballista_right", 2): {2},
         ("ballista_flight_py", 1): {2}, ("ballista_flight_py", 2): {2},
         ("ballista_flight_rs", 1): {2}, ("ballista_flight_rs", 2): {2},
+        ("polars_bio_parquet", 1): {1}, ("polars_bio_parquet", 2): {2},
+        ("ballista_parquet", 1): {2}, ("ballista_parquet", 2): {2},
     }
 
 
@@ -183,7 +188,7 @@ def test_sail_reports_workers_tasks_and_side(series):
     task returns one row; sail_right indexes df2 in overlap."""
     _, df = series
     sail = df.filter(pl.col("variant").str.starts_with("sail") & ~pl.col("is_control"))
-    assert set(sail["variant"]) == {"sail", "sail_right", "sail_stream_py", "sail_flight_py"}
+    assert set(sail["variant"]) == {"sail", "sail_right", "sail_stream_py", "sail_flight_py", "sail_parquet"}
     for row in sail.iter_rows(named=True):
         extra = json.loads(row["extra"])
         assert extra["sail_workers"] == row["parallelism"], row
@@ -222,7 +227,9 @@ def test_result_mode_a_keeps_the_result_with_the_engine(series):
     }
     stream = {"ballista_flight_py", "ballista_flight_rs", "sail_stream_py", "sail_flight_py"}
     assert {mode for variant, mode in modes if variant in stream} == {"stream-count"}
-    assert {mode for variant, mode in modes if variant not in stream} == {"count"}
+    # The write Parquet variants write in every run; their warm-up checksum is read from the files.
+    assert {mode for variant, mode in modes if variant in PARQUET_VARIANTS} == {"parquet"}
+    assert {mode for variant, mode in modes if variant not in stream | PARQUET_VARIANTS} == {"count"}
     receivers = {
         (variant, json.loads(e)["receiver"]) for variant, e in zip(measured["variant"], measured["extra"])
         if variant in stream

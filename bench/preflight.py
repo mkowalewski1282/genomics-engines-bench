@@ -185,7 +185,7 @@ def check_index_leftovers() -> None:
 
 #: Free space the output directory of the write Parquet variants needs before a series: the
 #: largest result (overlap 7-8 and 8-7, 307 M rows) takes a few GB per run; the value of the memory
-#: and disk trial replaces this one (plan 2026-12-21, Task 10).
+#: and disk trial (bench/conf/parquet_memory.yaml) replaces this one.
 OUTPUT_MIN_FREE_BYTES = 20 * 2**30
 #: Below this much free space on C: (WSL: the Linux disk is a growing file on C:, and a full C:
 #: stops WSL) a warning is printed.
