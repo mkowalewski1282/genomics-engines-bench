@@ -31,10 +31,12 @@ VARIANT_STYLE = {
     "sail_right": ("#0f7d8c", "<"),
     "sail_stream_py": ("#7a9a1f", ">"),
     "sail_flight_py": ("#3f8f3f", "*"),
+    "datafusion_distributed": ("#b83dba", "8"),
     # Write Parquet: a darker shade of the engine's colour, a marker of its own.
     "polars_bio_parquet": ("#1a4f99", "h"),
     "ballista_parquet": ("#a8471d", "p"),
     "sail_parquet": ("#0d6b47", "d"),
+    "datafusion_distributed_parquet": ("#7a1f5c", "H"),
 }
 VARIANT_ORDER = list(VARIANT_STYLE)
 #: Columns of the sampled PSS (orchestrator.PssSampler), added on 2026-12-11 (the shared-memory
@@ -50,7 +52,7 @@ PARQUET_COLUMNS = ["sync_s", "output_files", "output_bytes", "output_schema", "p
                    "base_dirty_writeback"]
 #: The polars-bio variant a variant's speedup is measured against at P = 1: that of its endpoint.
 POLARS_BIO_OF = {"polars_bio_parquet": "polars_bio_parquet", "ballista_parquet": "polars_bio_parquet",
-                 "sail_parquet": "polars_bio_parquet"}
+                 "sail_parquet": "polars_bio_parquet", "datafusion_distributed_parquet": "polars_bio_parquet"}
 SURFACE, INK, INK_MUTED, GRID = "#fcfcfb", "#0b0b0b", "#52514e", "#e4e3df"
 
 

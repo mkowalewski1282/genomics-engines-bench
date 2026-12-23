@@ -146,6 +146,7 @@ def test_blocks_are_variants_times_parallelism():
         "polars_bio", "ballista", "ballista_local", "ballista_right", "ballista_flight_py",
         "ballista_flight_rs", "sail", "sail_right", "sail_stream_py", "sail_flight_py",
         "polars_bio_parquet", "ballista_parquet", "sail_parquet",
+        "datafusion_distributed", "datafusion_distributed_parquet",
     )
     assert blocks(cfg) == [Block(v, p) for v in ("polars_bio", "ballista", "sail") for p in (1, 2, 4, 8)]
     assert len(blocks(cfg)) == 12
@@ -399,6 +400,7 @@ def test_engines_compare_config_loads():
     assert [s.id for s in cfg.scenarios] == [s.id for s in delivery.scenarios] and len(cfg.scenarios) == 31
     assert cfg.variants == (
         "polars_bio", "ballista", "sail", "sail_right", "polars_bio_parquet", "ballista_parquet", "sail_parquet",
+        "datafusion_distributed", "datafusion_distributed_parquet",
     )
     assert {VARIANT_ENDPOINT[v] for v in cfg.variants} == {"compute, in-process Python", "compute", "write Parquet"}
     assert cfg.parallelism == (1, 2, 4, 8)
@@ -491,10 +493,35 @@ def test_every_variant_names_its_endpoint():
 def test_parquet_variants_have_the_write_parquet_endpoint():
     from bench.config import PARQUET_VARIANTS
 
-    assert PARQUET_VARIANTS == {"polars_bio_parquet", "ballista_parquet", "sail_parquet"}
+    assert PARQUET_VARIANTS == {
+        "polars_bio_parquet", "ballista_parquet", "sail_parquet", "datafusion_distributed_parquet",
+    }
     assert all(v in VARIANTS and VARIANT_ENDPOINT[v] == "write Parquet" for v in PARQUET_VARIANTS)
     assert VARIANT_ENV["ballista_parquet"] == VARIANT_ENV["ballista"]
     assert SAIL_VARIANTS["sail_parquet"] == "smaller"
+
+
+def test_dfd_variants_use_the_index_settings_of_ballista():
+    """The third engine with the same index as `ballista`: built once, overlap indexing the smaller input."""
+    from bench.config import DFD_VARIANTS
+
+    assert set(DFD_VARIANTS) == {"datafusion_distributed", "datafusion_distributed_parquet"}
+    assert all(env == VARIANT_ENV["ballista"] for env in DFD_VARIANTS.values())
+    assert VARIANTS[-2:] == ("datafusion_distributed", "datafusion_distributed_parquet")
+    assert VARIANT_ENDPOINT["datafusion_distributed"] == "compute"
+
+
+def test_datafusion_distributed_configs_load():
+    """The smoke run covers every scenario of the series for both variants at every P; the memory
+    trial its largest ones."""
+    series = load(REPO / "bench" / "conf" / "engines_compare.yaml")
+    smoke = load(REPO / "bench" / "conf" / "datafusion_distributed_smoke.yaml")
+    assert smoke.scenarios == series.scenarios and smoke.parallelism == (1, 2, 4, 8)
+    assert (smoke.warmup, smoke.repeats, smoke.result_mode) == (1, 1, "a") and smoke.skip == ()
+    memory = load(REPO / "bench" / "conf" / "datafusion_distributed_memory.yaml")
+    trial = load(REPO / "bench" / "conf" / "parquet_memory.yaml")
+    assert memory.scenarios == trial.scenarios and memory.parallelism == trial.parallelism
+    assert smoke.variants == memory.variants == ("datafusion_distributed", "datafusion_distributed_parquet")
 
 
 def test_output_dir_defaults_to_bench_output_in_home():

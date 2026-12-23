@@ -7,7 +7,8 @@ Reference result: polars-bio on 1 partition. With polars-bio 0.36 all runs are e
 valid, including polars-bio on multiple partitions, which in 0.28 computed merge and subtract
 separately in each partition (bug #372, fixed in 0.29.0).
 
-Requires the ballista_node and bench_client binaries (debug). Swap is excluded from the criteria
+Requires the binaries of Ballista (ballista_node, bench_client) and datafusion-distributed
+(dfd_worker, dfd_bench_client), debug. Swap is excluded from the criteria
 (pswpout and pswpin replaced by a constant): its detection is covered by unit tests, and here an
 accidental swap by another application must not cause false failures."""
 
@@ -87,6 +88,8 @@ def test_rows_record_parallelism_cpus_and_smt(series):
         ("sail_stream_py", 1), ("sail_stream_py", 2), ("sail_flight_py", 1), ("sail_flight_py", 2),
         ("polars_bio_parquet", 1), ("polars_bio_parquet", 2), ("ballista_parquet", 1), ("ballista_parquet", 2),
         ("sail_parquet", 1), ("sail_parquet", 2),
+        ("datafusion_distributed", 1), ("datafusion_distributed", 2),
+        ("datafusion_distributed_parquet", 1), ("datafusion_distributed_parquet", 2),
     }
     for row in df.iter_rows(named=True):
         if row["variant"] == CONTROL_VARIANT:
@@ -114,6 +117,8 @@ def test_partitions_follow_variant_and_parallelism(series):
         ("ballista_flight_rs", 1): {2}, ("ballista_flight_rs", 2): {2},
         ("polars_bio_parquet", 1): {1}, ("polars_bio_parquet", 2): {2},
         ("ballista_parquet", 1): {2}, ("ballista_parquet", 2): {2},
+        ("datafusion_distributed", 1): {2}, ("datafusion_distributed", 2): {2},
+        ("datafusion_distributed_parquet", 1): {2}, ("datafusion_distributed_parquet", 2): {2},
     }
 
 
@@ -244,3 +249,16 @@ def test_result_mode_a_keeps_the_result_with_the_engine(series):
         if variant.startswith("sail_") and variant in stream
     }
     assert transports == {("sail_stream_py", "spark_connect"), ("sail_flight_py", "flight")}
+
+
+def test_datafusion_distributed_workers_are_measured(series):
+    """The memory of every worker and of the client, the index build time from the workers' logs; no
+    shuffle files (what the tasks exchange stays in memory)."""
+    _, df = series
+    rows = df.filter(pl.col("variant").str.starts_with("datafusion_distributed") & ~pl.col("is_control"))
+    assert set(rows["variant"]) == {"datafusion_distributed", "datafusion_distributed_parquet"}
+    for row in rows.iter_rows(named=True):
+        workers = {f"worker_{k}" for k in range(1, row["parallelism"] + 1)}
+        assert set(json.loads(row["peak_rss"])) == {"runner", *workers}, row
+        assert row["shuffle_bytes"] is None
+        assert ("index_build_s" in json.loads(row["extra"])) == (row["op"] != "merge"), row

@@ -760,7 +760,7 @@ def test_build_configuration_makes_binaries_stale(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("result_mode", ["count", "checksum"])
-@pytest.mark.parametrize("variant", ["polars_bio_parquet", "ballista_parquet", "sail_parquet"])
+@pytest.mark.parametrize("variant", ["polars_bio_parquet", "ballista_parquet", "sail_parquet", "datafusion_distributed_parquet"])
 def test_parquet_command_passes_the_directory(variant, result_mode, laptop, tmp_path):
     """A write Parquet variant writes in its warm-up and its measured runs alike: the runner gets
     `--result-mode parquet --parquet-dir DIR` whether the orchestrator asks for count or checksum."""
@@ -773,7 +773,7 @@ def test_parquet_command_passes_the_directory(variant, result_mode, laptop, tmp_
     assert cmd.argv[cmd.argv.index("--parquet-dir") + 1] == str(out)
 
 
-@pytest.mark.parametrize("variant", ["polars_bio", "ballista", "sail"])
+@pytest.mark.parametrize("variant", ["polars_bio", "ballista", "sail", "datafusion_distributed"])
 def test_parquet_dir_refused_by_other_engines(variant, laptop, tmp_path):
     e = engine(variant, 2, laptop, tmp_path)
     e.port = 50123
@@ -782,9 +782,181 @@ def test_parquet_dir_refused_by_other_engines(variant, laptop, tmp_path):
         e.command(Scenario("overlap", "1-2"), "count", parquet_dir=tmp_path / "run")
 
 
-@pytest.mark.parametrize("variant", ["polars_bio_parquet", "ballista_parquet", "sail_parquet"])
+@pytest.mark.parametrize("variant", ["polars_bio_parquet", "ballista_parquet", "sail_parquet", "datafusion_distributed_parquet"])
 def test_parquet_engine_needs_a_directory(variant, laptop, tmp_path):
     e = engine(variant, 2, laptop, tmp_path)
     e.port = 50123
     with pytest.raises(ValueError, match="parquet_dir"):
         e.command(Scenario("overlap", "1-2"), "count")
+
+
+# --- datafusion-distributed: P workers, no scheduler, the client is the coordinator ---
+
+
+def _fake_workers(monkeypatch) -> list[_FakePopen]:
+    spawned: list[_FakePopen] = []
+
+    def popen(argv, **kwargs):
+        spawned.append(_FakePopen(argv, **kwargs))
+        return spawned[-1]
+
+    monkeypatch.setattr(engines, "require_dfd_binaries", lambda profile: None)
+    monkeypatch.setattr(engines.subprocess, "Popen", popen)
+    monkeypatch.setattr(engines, "wait_for_port", lambda *args, **kwargs: None)
+    return spawned
+
+
+def _listen_address(worker: _FakePopen) -> str:
+    return worker.argv[worker.argv.index("--listen") + 1]
+
+
+def test_dfd_engine_pins_one_worker_per_cpu(laptop, tmp_path, monkeypatch):
+    """P = 4: worker k on the k-th CPU of the layout, the client (the coordinator) on the system
+    core, BIO_TARGET_PARTITIONS = P in the client."""
+    spawned = _fake_workers(monkeypatch)
+    dfd = engine("datafusion_distributed", 4, laptop, tmp_path)
+    dfd.start()
+    try:
+        assert [p.argv[:3] for p in spawned] == [["taskset", "-c", str(c)] for c in (2, 4, 6, 8)]
+        assert all(p.argv[3].endswith("/dfd_worker") for p in spawned)
+        assert dfd.cpus == (2, 4, 6, 8)
+        assert list(dfd.server_pids()) == ["worker_1", "worker_2", "worker_3", "worker_4"]
+        assert dfd.shuffle_dirs() == [] and dfd.supports_result_modes
+        cmd = dfd.command(Scenario("overlap", "1-2"), "count")
+        assert cmd.argv[:3] == ["taskset", "-c", "0,1"] and cmd.argv[3].endswith("/dfd_bench_client")
+        assert cmd.argv[-2:] == ["--result-mode", "count"]
+        assert cmd.env["BIO_TARGET_PARTITIONS"] == "4"
+        assert "--result-mode" not in dfd.command(Scenario("merge", "1")).argv
+    finally:
+        dfd.stop()
+
+
+def test_dfd_engine_uses_two_tasks_at_p1(laptop, tmp_path, monkeypatch):
+    """datafusion-distributed runs a stage of a single task in the client: P = 1 is two tasks on one
+    worker (as Ballista's two partitions on one executor)."""
+    spawned = _fake_workers(monkeypatch)
+    dfd = engine("datafusion_distributed", 1, laptop, tmp_path)
+    dfd.start()
+    try:
+        assert len(spawned) == 1
+        assert dfd.command(Scenario("overlap", "1-2")).env["BIO_TARGET_PARTITIONS"] == "2"
+        assert dfd.env_record() == {
+            "BIO_TARGET_PARTITIONS": "2", "BIO_INDEX_MODE": "shared", "BIO_OVERLAP_INDEX_SIDE": "smaller",
+        }
+    finally:
+        dfd.stop()
+
+
+def test_dfd_command_passes_every_worker_address(laptop, tmp_path, monkeypatch):
+    """DFD_WORKERS: the addresses in the order of the CPUs (task k runs on worker k mod P)."""
+    spawned = _fake_workers(monkeypatch)
+    dfd = engine("datafusion_distributed", 3, laptop, tmp_path)
+    dfd.start()
+    try:
+        workers = dfd.command(Scenario("overlap", "1-2")).env["DFD_WORKERS"].split(",")
+        assert workers == [f"http://{_listen_address(p)}" for p in spawned] and len(set(workers)) == 3
+    finally:
+        dfd.stop()
+
+
+def test_dfd_stop_removes_index_dir_and_processes(laptop, tmp_path, monkeypatch):
+    """The index directory is one for the workers and the client, on the tmpfs, and is gone with the
+    engine; a restart starts new workers."""
+    shm = tmp_path / "shm"
+    shm.mkdir()
+    monkeypatch.setattr(engines, "INDEX_TMPFS", shm)
+    spawned = _fake_workers(monkeypatch)
+    dfd = engine("datafusion_distributed", 2, laptop, tmp_path)
+    dfd.start()
+    dirs = {p.env["BIO_INDEX_DIR"] for p in spawned} | {dfd.command(Scenario("merge", "1")).env["BIO_INDEX_DIR"]}
+    index_dir = Path(dirs.pop())
+    assert not dirs and index_dir.parent.parent == shm
+    assert index_dir.parent.name.startswith(engines.INDEX_DIR_PREFIX)
+    index_dir.mkdir()
+    (index_dir / "index.arrow").write_bytes(b"x")
+    dfd.restart()
+    assert not index_dir.exists() and len(spawned) == 4
+    assert [p.returncode for p in spawned[:2]] == [-15, -15] and dfd.dead() == []
+    spawned[-1].returncode = 1
+    assert dfd.dead() == ["worker_2"]
+    dfd.stop()
+    assert list(shm.iterdir()) == [] and dfd.server_pids() == {}
+
+
+def test_dfd_log_metrics_include_index_build_time(laptop, tmp_path):
+    dfd = engine("datafusion_distributed", 2, laptop, tmp_path)
+    (tmp_path / "logs").mkdir()
+    mark = dfd.log_mark()
+    (tmp_path / "logs" / "worker_2.log").write_text(
+        "INFO genomics_interval_kernels::indexed_probe: index_build_ms=250 index_rows=9 index_bytes=99\n"
+    )
+    assert dfd.log_metrics(mark) == {"index_build_s": 0.25}
+    assert dfd.log_metrics(dfd.log_mark()) == {}
+
+
+def test_dfd_explain_command(laptop, tmp_path, monkeypatch):
+    _fake_workers(monkeypatch)
+    dfd = engine("datafusion_distributed", 2, laptop, tmp_path)
+    dfd.start()
+    try:
+        cmd = dfd.explain_command(Scenario("overlap", "1-2"), tmp_path / "plan.txt", "count")
+        assert cmd.argv[-2:] == ["--explain-analyze", str(tmp_path / "plan.txt")]
+    finally:
+        dfd.stop()
+    assert engine("datafusion_distributed_parquet", 2, laptop, tmp_path).explain_command(
+        Scenario("overlap", "1-2"), tmp_path / "plan.txt") is None
+
+
+def test_stale_dfd_binary_is_rejected(tmp_path, monkeypatch):
+    root = tmp_path / "datafusion-distributed-genomics"
+    (root / "src" / "bin").mkdir(parents=True)
+    (root / "target" / "debug").mkdir(parents=True)
+    sources = [root / "Cargo.toml", root / "Cargo.lock", root / "src" / "session.rs"]
+    sources += [root / "src" / "bin" / f"{name}.rs" for name in ("dfd_worker", "dfd_bench_client")]
+    for source in sources:
+        source.write_text("")
+        _set_mtime(source, 500_000)
+    monkeypatch.setattr(engines, "DFD_DIR", root)
+    with pytest.raises(EngineError, match=r"missing binary .*dfd_worker.*cargo build"):
+        engines.require_dfd_binaries("debug")
+    for name in ("dfd_worker", "dfd_bench_client"):
+        (root / "target" / "debug" / name).write_bytes(b"binary")
+        _set_mtime(root / "target" / "debug" / name, 1_000_000)
+    engines.require_dfd_binaries("debug")
+    _set_mtime(root / "src" / "session.rs", 2_000_000)
+    with pytest.raises(EngineError, match=r"dfd_worker is older than .*session\.rs.*cargo build"):
+        engines.require_dfd_binaries("debug")
+
+
+def test_uninitialised_dfd_submodule_is_reported(tmp_path, monkeypatch):
+    root = tmp_path / "engines" / "datafusion-distributed-genomics"
+    root.mkdir(parents=True)
+    monkeypatch.setattr(engines, "DFD_DIR", root)
+    with pytest.raises(EngineError, match="git submodule update --init"):
+        engines.require_dfd_binaries("debug")
+
+
+def test_dfd_variables_are_not_inherited(monkeypatch):
+    monkeypatch.setenv("DFD_WORKERS", "http://127.0.0.1:1")
+    assert "DFD_WORKERS" not in engines.base_env()
+
+
+def test_dfd_engine_runs_a_query(machine, tmp_path):
+    """Real processes (debug binaries): pinned workers, readiness, a run, a clean stop."""
+    from tests.parquet_fixture import FIXTURE_A, FIXTURE_B, write_parts
+
+    left, right = write_parts(FIXTURE_A, tmp_path / "a"), write_parts(FIXTURE_B, tmp_path / "b")
+    dfd = engine("datafusion_distributed", 2, machine, tmp_path)
+    dfd.start()
+    pids = dfd.server_pids()
+    try:
+        for pid, cpu in zip(pids.values(), cpus_for(machine, 2)):
+            assert allowed(pid) == {cpu}
+        cmd = dfd.command(Scenario("overlap", "1-2"), "count")
+        argv = [str(left) if a.endswith("fBrain-DS14718") else str(right) if a.endswith("exons") else a for a in cmd.argv]
+        done = subprocess.run(argv, env=cmd.env, cwd=cmd.cwd, capture_output=True, text=True, timeout=60)
+        assert done.returncode == 0, done.stderr
+        assert json.loads(done.stdout)["rows"] > 0
+    finally:
+        dfd.stop()
+    assert not any(Path(f"/proc/{pid}").exists() for pid in pids.values())

@@ -1,26 +1,30 @@
 # genomics-engines-bench
 
 A benchmark procedure for genomic interval operations (overlap, nearest, coverage, merge,
-subtract) on three engines at equal CPU budgets:
+subtract) on four engines at equal CPU budgets:
 
 - [polars-bio](https://github.com/biodatageeks/polars-bio) 0.37, one process with P threads;
 - [Apache Ballista](https://datafusion.apache.org/ballista/) 55, a scheduler and P executors
   ([ballista-genomics](https://github.com/mkowalewski1282/ballista-genomics));
 - [Sail](https://github.com/lakehq/sail) 0.7, one local-cluster server with P workers, driven from
-  PySpark ([sail-genomics](https://github.com/mkowalewski1282/sail-genomics)).
+  PySpark ([sail-genomics](https://github.com/mkowalewski1282/sail-genomics));
+- [datafusion-distributed](https://github.com/datafusion-contrib/datafusion-distributed) 5.0, P worker
+  processes, the client is the coordinator
+  ([datafusion-distributed-genomics](https://github.com/mkowalewski1282/datafusion-distributed-genomics)).
 
-Ballista and Sail compute with the same code:
+Ballista, Sail and datafusion-distributed compute with the same code:
 [genomics-interval-kernels](https://github.com/mkowalewski1282/genomics-interval-kernels) (the
 interval algorithms of polars-bio, the index built once per query, the planning of an operation,
-the row count and checksum of result mode A), pinned to the same commit in both submodules - the
-preflight checks it. Ballista runs the kernels as nodes of its distributed plans, Sail inside its
-`mapInArrow` tasks through the native module of sail-genomics.
+the row count and checksum of result mode A), pinned to the same commit in every submodule - the
+preflight checks it. Ballista and datafusion-distributed run the kernels as nodes of their distributed
+plans, Sail inside its `mapInArrow` tasks through the native module of sail-genomics.
 
 The repository contains the `bench/` tool (orchestrator, runners, validity rules, report) and its
-tests. The two engine repositories are git submodules under `engines/`; their own READMEs describe
+tests. The three engine repositories are git submodules under `engines/`; their own READMEs describe
 how each engine runs a query:
-[ballista-genomics/README.md](https://github.com/mkowalewski1282/ballista-genomics/blob/main/README.md)
-and [sail-genomics/README.md](https://github.com/mkowalewski1282/sail-genomics/blob/main/README.md).
+[ballista-genomics/README.md](https://github.com/mkowalewski1282/ballista-genomics/blob/main/README.md),
+[sail-genomics/README.md](https://github.com/mkowalewski1282/sail-genomics/blob/main/README.md) and
+[datafusion-distributed-genomics/README.md](https://github.com/mkowalewski1282/datafusion-distributed-genomics/blob/main/README.md).
 
 The tool runs on Linux only: it pins processes with `taskset` and reads the CPU topology from
 `/sys/devices/system/cpu`.
@@ -35,7 +39,7 @@ and the row counts.
 ## What it measures
 
 The independent variable is the parallelism P: the number of CPUs an engine may use. At every P
-all three engines get the same CPUs, and the tool measures the wall time of one operation on one
+all engines get the same CPUs, and the tool measures the wall time of one operation on one
 pair of datasets (`t_total_s`, from the start of the client to the checked result).
 
 | Engine | Processes at parallelism P | Task slots | CPUs |
@@ -43,15 +47,21 @@ pair of datasets (`t_total_s`, from the start of the client to the checked resul
 | polars-bio | 1 process, P threads (`POLARS_MAX_THREADS = P`, `target_partitions = P`) | P threads | the P CPUs of the block |
 | Ballista | scheduler + client, and P executors (`ballista_node executor`) | 1 slot per executor (`--concurrent-tasks 1`) | scheduler and client on the system core; each executor pinned to one of the P CPUs |
 | Sail | 1 server process (local-cluster) with P workers; the PySpark runner is a separate process | 1 slot per worker, `DEFAULT_PARALLELISM = P` | the server pinned to the P CPUs; the runner on the system core |
+| datafusion-distributed | P workers (`dfd_worker`) and the client (`dfd_bench_client`), which is the coordinator | no limit; the client sends worker k the tasks k, k + P, ... (one each, two at P = 1) | each worker pinned to one of the P CPUs; the client on the system core |
 
-Two details of the equal-resources rule:
+Three details of the equal-resources rule:
 
 - Ballista runs with `BIO_TARGET_PARTITIONS = max(P, 2)`. The Ballista binaries reject fewer than
   2 partitions (a bound from the plans with a hash shuffle by chromosome; the current plans split
   the probe input into equal row ranges and would work at 1, but the bound is kept). At P = 1 the
   only executor therefore computes 2 partitions one after the other on its single CPU.
-- The orchestrator, the Ballista scheduler and the clients (`bench_client`, `bench.runners.sail_runner`)
-  run on the system core, so they do not compete with the engine's CPUs.
+- datafusion-distributed runs with `BIO_TARGET_PARTITIONS = max(P, 2)` too: it computes a stage of a
+  single task in the client, not on a worker. At P = 1 the only worker gets both tasks at once and they
+  take turns on its CPU.
+- The orchestrator, the Ballista scheduler and the clients (`bench_client`, `dfd_bench_client`,
+  `bench.runners.sail_runner`) run on the system core, so they do not compete with the engine's CPUs.
+  One of them does a part of an operation there: `dfd_bench_client` computes the last phase of merge
+  ("Engine differences" below).
 
 ### CPU layout
 
@@ -77,8 +87,8 @@ On the validation laptop (6 cores, 12 threads; core 0 = CPUs 0 and 1) the blocks
 
 ## Processes and CPUs at P
 
-The diagrams show the three engines on the validation laptop. Every node is a real process; the
-label is its binary or module name and the CPUs it is pinned to.
+The diagrams show polars-bio and the three engines on the validation laptop. Every node is a real
+process; the label is its binary or module name and the CPUs it is pinned to.
 
 ### P = 4
 
@@ -101,6 +111,14 @@ flowchart LR
         direction LR
         sa_o["bench.orchestrator<br/>CPUs 0,1"] --> sa_r["bench.runners.sail_runner<br/>CPUs 0,1"]
         sa_r -->|"Spark Connect"| sa_s["bench.runners.sail_server<br/>4 workers x 1 slot, CPUs 2,4,6,8"]
+    end
+    subgraph DF["datafusion-distributed"]
+        direction LR
+        df_o["bench.orchestrator<br/>CPUs 0,1"] --> df_c["dfd_bench_client (coordinator)<br/>CPUs 0,1"]
+        df_c --> df_w1["dfd_worker 1<br/>CPU 2"]
+        df_c --> df_w2["dfd_worker 2<br/>CPU 4"]
+        df_c --> df_w3["dfd_worker 3<br/>CPU 6"]
+        df_c --> df_w4["dfd_worker 4<br/>CPU 8"]
     end
 ```
 
@@ -130,6 +148,18 @@ flowchart LR
         sa_o["bench.orchestrator<br/>CPUs 0,1"] --> sa_r["bench.runners.sail_runner<br/>CPUs 0,1"]
         sa_r -->|"Spark Connect"| sa_s["bench.runners.sail_server<br/>8 workers x 1 slot, CPUs 2,4,6,8,10 and SMT 3,5,7"]
     end
+    subgraph DF["datafusion-distributed"]
+        direction LR
+        df_o["bench.orchestrator<br/>CPUs 0,1"] --> df_c["dfd_bench_client (coordinator)<br/>CPUs 0,1"]
+        df_c --> df_w1["dfd_worker 1<br/>CPU 2"]
+        df_c --> df_w2["dfd_worker 2<br/>CPU 4"]
+        df_c --> df_w3["dfd_worker 3<br/>CPU 6"]
+        df_c --> df_w4["dfd_worker 4<br/>CPU 8"]
+        df_c --> df_w5["dfd_worker 5<br/>CPU 10"]
+        df_c --> df_w6["dfd_worker 6<br/>CPU 3 (SMT)"]
+        df_c --> df_w7["dfd_worker 7<br/>CPU 5 (SMT)"]
+        df_c --> df_w8["dfd_worker 8<br/>CPU 7 (SMT)"]
+    end
 ```
 
 ## Quick start
@@ -146,7 +176,7 @@ cd genomics-engines-bench
 also builds the native module of sail-genomics in release mode: a cold build compiles DataFusion
 and takes about 30-40 minutes on 4 cores), builds the Ballista release binaries (`ballista_node`, `bench_client`; a cold build takes from about 15
 minutes to over an hour and uses one build job by default, because linking needs several GB of
-RAM) and downloads the databio-8p dataset into `~/bench_data` (or `$BENCH_DATA_ROOT`).
+RAM) and those of datafusion-distributed (`dfd_worker`, `dfd_bench_client`; about as long), and downloads the databio-8p dataset into `~/bench_data` (or `$BENCH_DATA_ROOT`).
 
 Then, with the machine idle (see [Run protocol](#run-protocol)):
 
@@ -260,7 +290,7 @@ uv run python -m bench.report bench/results/result_delivery/<timestamp>
 ### Engines comparison series
 
 `bench/conf/engines_compare.yaml` runs the 31 scenarios of the index-once series with
-polars-bio, Ballista and Sail, both engines on the same kernels, at P = 1, 2, 4, 8 in result
+polars-bio, Ballista, Sail and datafusion-distributed, the three engines on the same kernels, at P = 1, 2, 4, 8 in result
 mode A, with two endpoints of the measurement (since 2026-12-21): `compute` (the row count) and
 `write Parquet`. The delivery endpoints are measured by `bench/conf/result_delivery.yaml` and
 by series that name their variants (`VARIANT_ENDPOINT` in `bench/config.py`, the `endpoint`
@@ -268,11 +298,11 @@ column of `summary.md`):
 
 | Endpoint | Variants | Where the clock stops | What the client has after the run |
 |---|---|---|---|
-| compute | `ballista`, `sail`, `sail_right` | every task has computed its part of the result and returned one row `{rows, checksum}` | the row count (and in the warm-up the checksum) of the result; no row of the result left the engine |
+| compute | `ballista`, `sail`, `sail_right`, `datafusion_distributed` | every task has computed its part of the result and returned one row `{rows, checksum}` | the row count (and in the warm-up the checksum) of the result; no row of the result left the engine (in datafusion-distributed the last phase of merge, and so its result, is in the client's process) |
 | deliver to Python | `ballista_flight_py`, `sail_flight_py`, `sail_stream_py` | the last row of the result has reached the Python client process | the row count (checksum in the warm-up); every row passed through the client and was released |
 | deliver to Rust | `ballista_flight_rs` | the last row has reached bench_client's Rust receiver | as above, in Rust |
 | both, in-process | `polars_bio` | the last result batch has passed through the runner's Python process | as above: polars-bio computes in the client's own process, so its batches reach Python without a copy |
-| write Parquet | `polars_bio_parquet`, `ballista_parquet`, `sail_parquet` | every result file is closed (footer written; its pages may still be in the page cache) | Parquet files with every row of the result, in a directory of its own per run; the program holds nothing of the result; the runner reports the rows. `sync` right after the clock gives the time to the disk (`sync_s`; `to disk` in `summary.md`) |
+| write Parquet | `polars_bio_parquet`, `ballista_parquet`, `sail_parquet`, `datafusion_distributed_parquet` | every result file is closed (footer written; its pages may still be in the page cache) | Parquet files with every row of the result, in a directory of its own per run; the program holds nothing of the result; the runner reports the rows. `sync` right after the clock gives the time to the disk (`sync_s`; `to disk` in `summary.md`) |
 
 No variant keeps the result after the run: the result of the largest scenarios (overlap 7-8 and
 8-7: 307 M rows, about 10 GB) does not fit in the memory of the validation machine. The
@@ -287,19 +317,21 @@ and sorting the hits for every probe row: the same results, subtract faster in b
 subtract scenarios by 10-40%). Subtract times of series before it are not comparable with later
 ones.
 
-**Write Parquet.** Every task of Ballista and Sail writes its part of the result to its own file
+**Write Parquet.** Every task of Ballista, Sail and datafusion-distributed writes its part of the
+result to its own file
 `part-<task>-<partition>.parquet` with the node of genomics-interval-kernels (`ResultParquetExec`:
 the Parquet writer of arrow-rs, fed the result batches as they come, the file closed before the
 task returns its summary row); polars-bio writes through DataFusion's writer (`write_parquet` of
-the DataFrame it returns), at least P files in parallel. The settings are the same in all three:
+the DataFrame it returns), at least P files in parallel. The settings are the same in all four:
 snappy, row groups of 1,048,576 rows, dictionary encoding, DataFusion's page and statistics
 defaults, the Arrow schema kept in the file's metadata (settings trial of 2026-12-21: zstd(1) gave
 files only 11% smaller, uncompressed 5% larger than snappy). The library is the same (`parquet`
 of arrow-rs), in version 59.3.2 in the engines and 58.1.0 in polars-bio (datafusion-python 53).
 One difference stays: DataFusion's writer encodes the columns of a file in parallel
 (`allow_single_file_parallelism`, its default, which polars-bio's `write_parquet` does not let
-the caller change), within the P CPUs of the run, while a task of Ballista or Sail encodes its
-file on its own thread. The files go to `output_dir` (configuration key, default
+the caller change), within the P CPUs of the run, while a task of the three engines encodes its
+file on its own thread (for merge in datafusion-distributed that is a thread of the client, on the
+system core). The files go to `output_dir` (configuration key, default
 `~/bench_output`; outside the repository, never on a tmpfs - the preflight checks the mount
 table): the orchestrator gives every run an
 empty directory of its own (`<output_dir>/<series>-<time>/run-NNNNN`), reads the footers after
@@ -308,7 +340,10 @@ schema; a file without a footer makes the run invalid; in the warm-up also the c
 rows read back), and removes the directory, also after a killed run. The preflight refuses an `output_dir` with files left by a
 killed series or with less than `OUTPUT_MIN_FREE_BYTES` free (`bench/preflight.py`), and warns when
 `/mnt/c` (WSL's disk grows there) is short of space. Smoke: `bench/conf/endpoints_smoke.yaml`;
-memory and disk trial: `bench/conf/parquet_memory.yaml` (2026-12-22: Ballista and Sail fit every
+memory and disk trial of datafusion-distributed: `bench/conf/datafusion_distributed_memory.yaml`
+(2026-12-23: every cell fits, without swap; the largest `peak_pss_sum` 0.77 GiB, and 1.78 GiB in the
+smoke run of every scenario, nearest 7-8 at P = 4); of the other engines:
+`bench/conf/parquet_memory.yaml` (2026-12-22: Ballista and Sail fit every
 cell of the largest results at P = 1, 4, 8; 1.11 GiB of files per run at most, Dirty + Writeback
 up to about 0.4 GiB; polars-bio overlap 7-8 at P = 8 does not fit in 5 GB and is skipped; at P = 4
 its warm-up swapped out 0.8 MB once - the cell runs, and a warm-up that swaps leaves it without a
@@ -327,23 +362,25 @@ arguments of the client runner (`bench/runners/sail_runner.py`), not in an envir
 | `sail_stream_py` | as `sail` | every row streamed to the runner over Spark Connect (`--stream`): counted, in the warm-up checksummed, table by table | `ballista_flight_py` |
 | `sail_flight_py` | as `sail` | every row sent by the tasks over Arrow Flight to the runner's receiver (`--flight`; the transport of genomics-interval-kernels and the receiver of `ballista_flight_py`): counted, in the warm-up checksummed, batch by batch; Sail gets one summary row per task | `ballista_flight_py` |
 
-The series has `polars_bio`, `ballista`, `sail`, `sail_right`, `polars_bio_parquet`,
-`ballista_parquet` and `sail_parquet`: `ballista` against `sail` compares two engines computing
-with the same kernels, the write Parquet variants the same engines writing the whole result with
-the same writer. (Until 2026-12-21 the series had the delivery variants instead of the write
+The series has `polars_bio`, `ballista`, `sail`, `sail_right`, `datafusion_distributed`,
+`polars_bio_parquet`, `ballista_parquet`, `sail_parquet` and `datafusion_distributed_parquet`:
+`ballista`, `sail` and `datafusion_distributed` are three engines computing with the same kernels, the
+write Parquet variants the same engines writing the whole result with the same writer. (Until 2026-12-21 the series had the delivery variants instead of the write
 Parquet ones: `ballista_flight_py` against `sail_flight_py` compares "compute and deliver every
 row to Python" with the same transport, and `sail_stream_py` shows Sail's own delivery over Spark
-Connect.) About 5000 runs, 9-11 hours; `--variants a,b,...`
+Connect.) About 6800 runs, 12-14.5 hours; `--variants a,b,...`
 runs a part of a series (recorded in its `env.json`). Before it,
-`bench/conf/engines_compare_smoke.yaml` (every variant, three scenarios, P = 1 and 4, about 10
-minutes) checks that every run is valid. Both follow the
-[Run protocol](#run-protocol), with release builds of both engines:
+`bench/conf/engines_compare_smoke.yaml` (every variant, three scenarios, P = 1 and 4, about 13
+minutes) checks that every run is valid, and `bench/conf/datafusion_distributed_smoke.yaml` every scenario of
+the newest engine. All follow the [Run protocol](#run-protocol), with release builds of every engine:
 
 ```bash
 cd engines/ballista-genomics && CARGO_BUILD_JOBS=1 cargo build --release --bins && cd ../..
+cd engines/datafusion-distributed-genomics && CARGO_BUILD_JOBS=1 cargo build --release --bins && cd ../..
 CARGO_BUILD_JOBS=1 uv sync --locked
 uv run python -m bench.orchestrator bench/conf/engines_compare_smoke.yaml
 uv run python -m bench.orchestrator bench/conf/endpoints_smoke.yaml
+uv run python -m bench.orchestrator bench/conf/datafusion_distributed_smoke.yaml
 uv run python -m bench.orchestrator bench/conf/engines_compare.yaml
 uv run python -m bench.report bench/results/engines_compare/<timestamp>
 ```
@@ -365,8 +402,8 @@ makes P equal parts at every P except for the two smallest datasets (probe of 20
 1-2 and 2-1, merge 1 and 2, overlap 1-2 and 2-1 (overlap probes the larger input, exons; with
 `sail_right` overlap 1-2 probes fBrain) - run on fewer than P tasks in Sail at those P.
 
-**Engine differences.** Both engines run the same kernels from the same commit; around them they
-differ in (sail-genomics TECHNICAL.md, "Differences from ballista-genomics"):
+**Engine differences.** The engines run the same kernels from the same commit; around them Ballista
+and Sail differ in (sail-genomics TECHNICAL.md, "Differences from ballista-genomics"):
 
 - the batches: both engines feed the kernels 8,192-row batches (Sail's 65,536-row batches are
   pushed through the kernels in slices), but in mode `rows` Sail coalesces the result to
@@ -395,6 +432,23 @@ differ in (sail-genomics TECHNICAL.md, "Differences from ballista-genomics"):
   transport `ballista_flight_py` uses (genomics-interval-kernels, `flight_stream`), with flow
   control, so it runs every scenario, overlap 7-8 and 8-7 included.
 
+datafusion-distributed shares with Ballista the plans, the codecs, the split of the probe input, the
+index file mapped by every process and the strings (`Utf8View`), and differs in:
+
+- **the last phase of merge runs in the client's process on the system core, that is outside the P
+  CPUs of the block, and may overlap in time with the first phase**; in Ballista it is a task of one
+  of the P executors. There is no setting for it in datafusion-distributed 5.0. It matters most
+  where the first phase leaves many rows (merge of dataset 5: 1.63 M result rows). In
+  `datafusion_distributed_parquet` that phase also writes the result file of merge;
+- planning runs in the client's process (in Ballista in the scheduler, on the same core). The
+  connections are inside the time in both: this client connects to the workers, Ballista's to the
+  scheduler and, for the rows of the result, to the executors;
+- at P = 1 the two tasks are on the worker at the same time (in Ballista one after the other);
+- the clock stops at the end of the result stream, which in datafusion-distributed comes after every
+  worker has sent the metrics of its task;
+- what tasks exchange (one row per task, the partial results of merge) goes over gRPC and is not
+  written to files, so `shuffle_bytes` stays null.
+
 ## Run protocol
 
 A series is a list of blocks, one per (engine, P). Each block follows the same protocol.
@@ -421,7 +475,7 @@ A series is a list of blocks, one per (engine, P). Each block follows the same p
   the block is invalid (default tolerance 10%) and is repeated once; if the second attempt drifts
   too, it stays invalid. Fewer than half valid control runs at either end also invalidates the
   block.
-- **Index directory of Ballista.** In index mode `shared` one executor writes the index to a file
+- **Index directory of Ballista and datafusion-distributed.** In index mode `shared` one process writes the index to a file
   that the others map (`BIO_INDEX_DIR`). The benchmark puts that directory on the tmpfs
   `/dev/shm` (in the block's temporary directory on a system without it), so the file stays in
   memory and never goes to disk. On ext4 the index file of nearest 7-8 (797 MB) was larger than
@@ -448,11 +502,11 @@ A series is a list of blocks, one per (engine, P). Each block follows the same p
 - **Preflight.** Before the first run the tool checks that the data of every scenario is present,
   that the CPU topology can be read and leaves P = 1 and the two control-run CPUs outside the
   system core, that swap is empty, that `taskset` is installed and `pysail` can be imported (series
-  with Sail), that the Ballista binaries exist and are newer than their sources (series with
-  Ballista), and that the engines run the same kernels: `bench_client --version-info` and
-  `sail_genomics._native.build_info()` report the same `kernels_source` = `git:<rev>` (never a
-  local checkout of genomics-interval-kernels), and the native module is a release build with the
-  COITree variant of the Ballista binaries.
+  with Sail), that the binaries of Ballista and datafusion-distributed exist and are newer than their
+  sources (series with those engines), and that the engines run the same kernels: `bench_client
+  --version-info`, `dfd_bench_client --version-info` and `sail_genomics._native.build_info()` report the same `kernels_source` = `git:<rev>` (never a
+  local checkout of genomics-interval-kernels) and the same COITree variant, and the native module is a
+  release build.
 
 Only valid runs enter the medians of the report. The scaling series is 12 blocks x 80 runs = 960
 runs plus 10 reference runs, about 1.5 hours; when every block repeats after control-run drift it
@@ -519,7 +573,7 @@ index file the executors map), which the sum of peak RSS counts once per process
 PSS once.
 
 - `variant`: `polars_bio`, `ballista`, `ballista_local`, `ballista_right`, `ballista_flight_py`,
-  `ballista_flight_rs` or `sail` (the Ballista variants of the [index-once
+  `ballista_flight_rs`, `sail` or `datafusion_distributed` (the Ballista variants of the [index-once
   series](#index-once-series) differ only in their index settings, the
   [result-delivery variants](#result-delivery-variants) in how the result reaches the client).
 - `endpoint`: where the clock stops (`bench/config.py`, `VARIANT_ENDPOINT`).
@@ -550,7 +604,8 @@ time against P for every variant of the series; hollow markers are SMT points. T
 ## How to read the memory numbers
 
 `runs.parquet` has two measures of the memory of a run, taken for the engine processes (Ballista:
-the scheduler and the executors; Sail: the server) and for the runner.
+the scheduler and the executors; Sail: the server; datafusion-distributed: the workers) and for the
+runner.
 
 - **Peak RSS** (`peak_rss` per process, `peak_rss_sum`, `base_rss`): the peak resident set of
   each process (`VmHWM`), reset before the run and kept exactly by the kernel. RSS counts every
@@ -568,8 +623,9 @@ the scheduler and the executors; Sail: the server) and for the runner.
   `peak_pss_sum` is the largest sum within one sample. `peak_pss_anon_sum` is the anonymous part
   (heap, buffers): it can leave memory only to swap. `peak_pss_file_sum` is the file-backed part
   (the binaries, mapped input files): the kernel can drop it under pressure and read it back
-  from disk. `peak_pss_shmem_sum` is the shared-memory part: Ballista's index file mapped from
-  `/dev/shm`; like the anonymous part, it can leave memory only to swap. The PSS of the runner is that of its whole process group (`runner`: e.g. the Python
+  from disk. `peak_pss_shmem_sum` is the shared-memory part: the index file of Ballista and
+  datafusion-distributed mapped from `/dev/shm`; like the anonymous part, it can leave memory only
+  to swap. The PSS of the runner is that of its whole process group (`runner`: e.g. the Python
   flight runner and the `bench_client` it starts).
 - **Limits.** PSS is sampled: a peak shorter than the interval can be missed, and a run shorter
   than the interval has one sample, taken as it starts, so compare PSS for runs of a second or
@@ -590,13 +646,13 @@ the scheduler and the executors; Sail: the server) and for the runner.
 ### How a run's memory is measured, step by step
 
 1. Before the run (after the pause `settle_s`), for every engine process - Ballista's scheduler and
-   executors, Sail's server; polars-bio has none, it computes in its runner - the orchestrator
-   writes `5` to `/proc/<pid>/clear_refs`: the kernel sets the process's peak (`VmHWM`) to its
-   current RSS. It then reads `VmRSS` (`base_rss`) and `smaps_rollup` (`base_pss`). The engine was
-   started for this scenario and has run its warm-up, so the base includes what the warm-up left
-   behind (memory the allocators keep for reuse).
-2. The runner (`bench_client`, the Python runners) resets its own peak the same way right before
-   it sends the query and reads its `VmHWM` when the clock stops.
+   executors, Sail's server, the workers of datafusion-distributed; polars-bio has none, it computes
+   in its runner - the orchestrator writes `5` to `/proc/<pid>/clear_refs`: the kernel sets the
+   process's peak (`VmHWM`) to its current RSS. It then reads `VmRSS` (`base_rss`) and
+   `smaps_rollup` (`base_pss`). The engine was started for this scenario and has run its warm-up, so
+   the base includes what the warm-up left behind (memory the allocators keep for reuse).
+2. The runner (`bench_client`, `dfd_bench_client`, the Python runners) resets its own peak the same
+   way right before it sends the query and reads its `VmHWM` when the clock stops.
 3. While the runner runs, every `PSS_INTERVAL_S` (0.5 s) the orchestrator reads `smaps_rollup` of
    every engine process and of every process in the runner's process group, adds them up for that
    moment and keeps the largest sum (`peak_pss_sum`), the largest sum of each part (anonymous,
@@ -607,9 +663,11 @@ the scheduler and the executors; Sail: the server) and for the runner.
    peak, also of a peak that lasted milliseconds. `pswpout` and `pswpin` from `/proc/vmstat`, read
    before and after, tell whether the run touched swap.
 
-The runners compute nothing of their own besides the row count (and the checksum in the warm-up)
-that the engine hands them; the orchestrator reads the result files of the write Parquet variants
-after the run, in a process of its own that is not sampled.
+The runners of Ballista and Sail compute nothing of their own besides the row count (and the
+checksum in the warm-up) that the engine hands them; `dfd_bench_client` also computes the last phase
+of merge and in `datafusion_distributed_parquet` writes its file, so its memory is a part of the
+engine's; the orchestrator reads the result files of the write Parquet variants after the run, in a
+process of its own that is not sampled.
 
 ### What the memory of a run is made of
 
@@ -660,13 +718,13 @@ the write Parquet variants write the batches as they come, and the polars-bio ru
 every batch once it is counted. Only result mode `full`, which is not in the series, keeps it.
 Inputs are held whole where the algorithm needs them:
 
-| Operation | Ballista, Sail (the kernels) | polars-bio (its physical plan) |
+| Operation | Ballista, Sail, datafusion-distributed (the kernels) | polars-bio (its physical plan) |
 |---|---|---|
 | overlap | the indexed input is collected and indexed once - the smaller one (`ballista_right`, `sail_right`: df2); the other is streamed | `IntervalJoinExec mode=CollectLeft`: df2 is collected and indexed; df1 is streamed |
 | nearest | df2 collected (into one batch) and indexed; df1 streamed | `NearestExec`: df2 indexed; df1 streamed |
 | coverage | df2 collected and indexed; df1 streamed | `CountOverlapsExec`: df2 indexed; df1 streamed |
 | subtract | df2 collected and merged into the union of its intervals; df1 streamed | both inputs repartitioned by chromosome (`RepartitionExec Hash(contig)`) before `SubtractExec` |
-| merge | each task collects and sorts its part of the input; Ballista merges the sorted parts in one streaming pass, Sail's final task sorts the partial results | the input repartitioned by chromosome before `MergeExec` |
+| merge | each task collects and sorts its part of the input; Ballista and datafusion-distributed merge the sorted parts in one streaming pass, Sail's final task sorts the partial results | the input repartitioned by chromosome before `MergeExec` |
 
 ### Why the largest runs fail on the validation machine
 
@@ -733,14 +791,15 @@ data of the scenario can be estimated later, outside the series:
 ## Known limitations
 
 - **DataFusion versions differ during the transition.** polars-bio 0.37 runs its interval
-  algorithms on DataFusion 53 with `datafusion-bio-function-ranges` v0.24.0. Ballista and Sail
+  algorithms on DataFusion 53 with `datafusion-bio-function-ranges` v0.24.0. The three engines
   (through genomics-interval-kernels) run on DataFusion 55.2 with v0.25.0. The crate logic is
   identical; the difference is the port to DataFusion 55. The asymmetry disappears once polars-bio
   ships DataFusion 55.
-- **Different clients.** Ballista's client is Rust (`bench_client`), Sail's is Python (PySpark over
-  Spark Connect), polars-bio runs in a Python process. The start of the client process, its
-  imports and the Spark Connect session (Sail's warm-up query) are before the clock; the query
-  itself and the result transfer differ between the clients, and `t_total_s` includes them.
+- **Different clients.** The clients of Ballista (`bench_client`) and datafusion-distributed
+  (`dfd_bench_client`) are Rust, Sail's is Python (PySpark over Spark Connect), polars-bio runs in a
+  Python process. The start of the client process, its imports and the Spark Connect session (Sail's
+  warm-up query) are before the clock; the query itself and the result transfer differ between the
+  clients, and `t_total_s` includes them.
 - **Local mode only.** Everything runs on one machine; there is no network between nodes.
 - **SMT at P = 8 on a 6-core laptop.** Three of the eight CPUs are second threads of cores that
   already run another CPU of the block. Such points are marked in the tables and plots.
@@ -752,17 +811,19 @@ data of the scenario can be estimated later, outside the series:
 - **Byte counters.** `shuffle_bytes` follows Ballista 55's per-task encoding of the plan, so it is
   not comparable with counters of older Ballista versions; `broadcast_bytes` is null since
   task plans carry no data.
-- **Two partitions at Ballista P = 1.** Ballista needs at least 2 partitions, so P = 1 is "2
-  partitions on one CPU", see [What it measures](#what-it-measures).
+- **Two partitions at P = 1 in Ballista and datafusion-distributed.** Both need at least 2, so P = 1
+  is "2 partitions on one CPU" (one after the other in Ballista, at once in datafusion-distributed),
+  see [What it measures](#what-it-measures).
 
 ## Tests and CI
 
-The tests run the debug Ballista binaries (`setup.sh` builds only the release ones), so build
-them first; `uv sync` builds the native module of sail-genomics. Then run the tests without the
-real dataset:
+The tests run the debug binaries of Ballista and datafusion-distributed (`setup.sh` builds only the
+release ones), so build them first; `uv sync` builds the native module of sail-genomics. Then run
+the tests without the real dataset:
 
 ```bash
 (cd engines/ballista-genomics && cargo build --bins --locked)
+(cd engines/datafusion-distributed-genomics && cargo build --bins --locked)
 uv run pytest -m "not real_data" -ra
 ```
 

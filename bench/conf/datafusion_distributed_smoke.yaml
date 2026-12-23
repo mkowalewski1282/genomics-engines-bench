@@ -1,0 +1,50 @@
+# Smoke run of datafusion-distributed before the common series: every scenario of engines_compare.yaml
+# in both of its variants at every P, one warm-up run (checksum against polars-bio) and one
+# measured run each. Not a timing series.
+#   uv run python -m bench.orchestrator bench/conf/datafusion_distributed_smoke.yaml \
+#       --swap-reset "sudo -n /usr/local/sbin/reset-swap"
+# Release builds, real data, the RAM checklist as for a series. 8 blocks of 2 control runs and 31
+# scenarios with 2 runs each = 512 runs. Then check
+# bench/results/datafusion_distributed_smoke/<time>/summary.md: every run valid, pswpout_delta = 0.
+series: datafusion_distributed_smoke
+scenarios:
+  - {op: overlap, pair: "1-2"}
+  - {op: overlap, pair: "2-1"}
+  - {op: overlap, pair: "3-7"}
+  - {op: overlap, pair: "7-3"}
+  - {op: overlap, pair: "7-8"}
+  - {op: overlap, pair: "8-7"}
+  - {op: nearest, pair: "1-2"}
+  - {op: nearest, pair: "2-1"}
+  - {op: nearest, pair: "3-7"}
+  - {op: nearest, pair: "7-3"}
+  - {op: nearest, pair: "7-8"}
+  - {op: nearest, pair: "8-7"}
+  - {op: coverage, pair: "1-2"}
+  - {op: coverage, pair: "2-1"}
+  - {op: coverage, pair: "3-7"}
+  - {op: coverage, pair: "7-3"}
+  - {op: coverage, pair: "7-8"}
+  - {op: coverage, pair: "8-7"}
+  - {op: subtract, pair: "1-2"}
+  - {op: subtract, pair: "2-1"}
+  - {op: subtract, pair: "3-7"}
+  - {op: subtract, pair: "7-3"}
+  - {op: subtract, pair: "7-8"}
+  - {op: subtract, pair: "8-7"}
+  - {op: subtract, pair: "5-1"}
+  - {op: merge, dataset: 5}
+  - {op: merge, dataset: 1}
+  - {op: merge, dataset: 2}
+  - {op: merge, dataset: 3}
+  - {op: merge, dataset: 7}
+  - {op: merge, dataset: 8}
+variants: [datafusion_distributed, datafusion_distributed_parquet]
+parallelism: [1, 2, 4, 8]
+repeats: 1
+warmup: 1
+control_repeats: 1
+control_tolerance: 0.5
+settle_s: 1.0
+seed: 20261203
+result_mode: a
