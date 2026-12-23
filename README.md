@@ -178,25 +178,45 @@ and takes about 30-40 minutes on 4 cores), builds the Ballista release binaries 
 minutes to over an hour and uses one build job by default, because linking needs several GB of
 RAM) and those of datafusion-distributed (`dfd_worker`, `dfd_bench_client`; about as long), and downloads the databio-8p dataset into `~/bench_data` (or `$BENCH_DATA_ROOT`).
 
-Then, with the machine idle (see [Run protocol](#run-protocol)):
+Then, with the machine idle and its swap empty (see [Run protocol](#run-protocol)):
 
 ```bash
-# 1. Smoke series: every engine at P = 1 and 2 on the smallest pair, about 15-20 minutes.
-uv run python -m bench.orchestrator bench/conf/smoke.yaml
+# The four engines on 14 scenarios at P = 1, 4, 8, only computing the result: about 1.5 hours.
+./run_series.sh
 
-# 2. Scaling series: 3 engines x P = 1, 2, 4, 8 x 10 scenarios, about 1.5 hours.
-uv run python -m bench.orchestrator bench/conf/scaling.yaml
-
-# 3. Report: summary.md, summary.csv and plots/ in the series directory.
-uv run python -m bench.report bench/results/scaling/<timestamp>
-
-# 4. Index-once series (see below): polars-bio and three Ballista variants, 31 scenarios.
-uv run python -m bench.orchestrator bench/conf/index_once.yaml
-uv run python -m bench.report bench/results/index_once/<timestamp>
+# The whole comparison: 31 scenarios at P = 1, 2, 4, 8, also writing the result to Parquet: 12-14.5 hours.
+./run_series.sh full
 ```
 
-`./run_series.sh` does all three steps: it prints the checklist, runs the smoke series, stops if
-it failed, runs the scaling series and writes the report of the newest scaling directory.
+Both print a checklist, run a smoke series first (every variant on three scenarios, about 15 minutes),
+stop if it failed, run the comparison and write its report. The times are those of the validation laptop.
+The result is the directory `bench/results/engines_preview/<timestamp>/` or
+`bench/results/engines_compare/<timestamp>/`; start with its `summary.md`
+([How to read summary.md](#how-to-read-summarymd)). The same by hand:
+
+```bash
+uv run python -m bench.orchestrator bench/conf/engines_compare_smoke.yaml
+uv run python -m bench.orchestrator bench/conf/engines_preview.yaml     # or engines_compare.yaml
+uv run python -m bench.report bench/results/engines_preview/<timestamp>
+```
+
+### On another machine
+
+The configurations are set up for the validation laptop (6 cores, 5 GB of RAM for WSL2):
+
+- **CPUs.** A P above the number of CPUs outside the first core is recorded as skipped. For more CPUs add
+  values to `parallelism` in the configuration. No series was run above P = 8 yet. Every dataset has 8
+  files and Sail splits its input by whole files, so above P = 8 some of its workers would have no work.
+- **Memory.** Three cells of `engines_compare.yaml` are skipped because they do not fit in 5 GB: overlap 7-8
+  at P = 8 for `polars_bio`, `polars_bio_parquet` and `sail_right`. With 16 GB or more delete their entries
+  from `skip` (in `engines_preview.yaml` the one of `polars_bio`); a run that still does not fit is stopped and
+  recorded as invalid, and the series goes on.
+- **Other users and programs.** The swap counters are those of the whole system and the control runs
+  measure its load, so a series on a shared machine loses runs and blocks to other people's work.
+- **What to keep.** `run_series.sh` writes the processor and the memory of the machine to `machine.txt`
+  in the directory of the series. To pass the results on, send that directory without `logs/`.
+
+### The orchestrator and the other series
 
 Options of the orchestrator: `--data-root DIR` (the parent of `databio-8p`; default
 `$BENCH_DATA_ROOT` or `~/bench_data`), `--results-dir DIR` (default `bench/results`) and
@@ -206,8 +226,11 @@ Every series writes to `<results-dir>/<series>/<YYYYmmdd-HHMMSS>/`: `runs.jsonl`
 outputs, where the configuration asks for them), and after `bench.report` also `summary.md`,
 `summary.csv` and `plots/<op>_<pair>.png`.
 
-Other series in `bench/conf/`: `control_noise.yaml` (the control run measured 20 times in a row,
-evaluated with `uv run python -m bench.control_noise bench/results/control-noise/<timestamp>`) and
+Other series in `bench/conf/`: `smoke.yaml` (polars-bio, Ballista and Sail at P = 1 and 2 on the
+smallest pair, every result delivered and checked), `scaling.yaml` (the same three at P = 1, 2, 4, 8 on
+10 scenarios, about 1.5 hours: the first series, before the shared kernels), `control_noise.yaml` (the
+control run measured 20 times in a row, evaluated with
+`uv run python -m bench.control_noise bench/results/control-noise/<timestamp>`) and
 `broadcast_check.yaml` (nearest and coverage on Ballista at P = 1, 2, 4, 8: completion under the
 512 MiB gRPC message limit and peak memory; written for the in-plan broadcast of the indexed table,
 which ballista-genomics no longer has - task plans carry no data, and `broadcast_bytes` stays null).
@@ -242,7 +265,7 @@ and the Ballista settings reported by `bench_client --version-info` are recorded
 
 `bench/conf/engines_preview.yaml` runs `polars_bio`, `ballista`, `sail` and `datafusion_distributed` with
 the settings of the [engines comparison](#engines-comparison-series) on 14 of its scenarios (the larger
-inputs) at P = 1, 4, 8, three rounds, endpoint "compute" only: about two hours for a first picture of all
+inputs) at P = 1, 4, 8, three rounds, endpoint "compute" only: about 1.5 hours for a first picture of all
 engines measured together. Its results are not meant for the thesis.
 
 ### Index-broadcast series
@@ -591,10 +614,24 @@ the procedure.
   (`rust-toolchain.toml`) and installed on the first `cargo` call.
 - No `protoc`: the Ballista crates ship their generated protobuf code, and no build script in
   the dependency tree runs `protoc`.
+- A C compiler and linker for the Rust crates (`build-essential` on Debian and Ubuntu).
+- A processor with the instruction set of Intel Skylake without AVX-512 (AVX2; every AMD Zen has it): the
+  engines are built for it, as the polars-bio wheel is.
+- Disk: about 45 GB free. The builds, the Python environment and the dataset take up to about 25 GB, and the
+  series that write Parquet start only with 20 GB free in `~/bench_output`.
 - Network access for `setup.sh` (submodules, crates, the dataset).
 - RAM: the validation series ran on a WSL2 laptop limited to 5 GB with editors and all other
   applications closed. Linking a Ballista binary needs several GB, hence one build job by default
   (`CARGO_BUILD_JOBS=N` raises it).
+
+On a fresh Ubuntu (also in WSL2) the tools come from:
+
+```bash
+sudo apt install -y build-essential git curl
+curl -LsSf https://astral.sh/uv/0.12.22/install.sh | sh
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+# then open a new terminal, so that uv and cargo are on PATH
+```
 
 Before a series: close editors and background applications, leave the machine idle, and start
 from empty swap (`free -h` shows `Swap` used 0B). If it is not empty: on WSL2 run `wsl --shutdown`
@@ -888,9 +925,17 @@ the system core (P up to 2 there).
 
 ## Results
 
-The first scaling series on the validation machine (2026-11-18) measured the earlier Sail path
-(grouping by chromosome with `applyInArrow` and the polars-bio library inside the tasks), not the
-current one on the shared kernels:
+There is no committed series with datafusion-distributed or with the write Parquet variants yet; it will be
+the full `engines_compare.yaml`. The newest one with polars-bio, Ballista and Sail on the shared kernels is
+of 2026-12-12 (31 scenarios, P = 1, 2, 4, 8; computing the result and delivering it to a client; 5957 of
+6074 runs valid):
+[summary.md](bench/results/engines_compare/20261212-035828/summary.md).
+
+### The first scaling series (2026-11-18)
+
+It measured the earlier Sail path (grouping by chromosome with `applyInArrow` and the polars-bio library
+inside the tasks), not the current one on the shared kernels, so its numbers do not describe the current
+engines:
 [summary.md](bench/results/scaling/20261118-213559/summary.md), the raw runs in `runs.parquet` and
 one plot per scenario in [plots/](bench/results/scaling/20261118-213559/plots/).
 

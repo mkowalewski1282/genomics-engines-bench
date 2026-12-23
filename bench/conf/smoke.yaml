@@ -1,7 +1,7 @@
 # Smoke series: all variants at P = 1 and 2 on the pair 1-2 (merge: dataset 1), 1 run without
 # warm-up — short, it only checks that the tool works; run it before every large series:
 #   uv run python -m bench.orchestrator bench/conf/smoke.yaml
-# The main series (scaling over P = 1, 2, 4, 8): bench/conf/scaling.yaml.
+# Before the comparison of the engines: bench/conf/engines_compare_smoke.yaml.
 series: smoke
 scenarios:
   - {op: overlap, pair: "1-2"}
