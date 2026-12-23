@@ -281,3 +281,16 @@ def test_summary_shows_the_cpu_time_of_the_client(tmp_path):
     text = (tmp_path / "summary.md").read_text()
     assert "| client CPU [s] |" in text
     assert "merge" in text[text.index("`client CPU`"):text.index("## merge 5")]
+
+
+def test_merge_tables_say_who_computes_the_last_phase(tmp_path):
+    """Under every table of merge with datafusion-distributed in it, and nowhere else."""
+    dfd = dict(variant="datafusion_distributed", parallelism=4)
+    _write_jsonl(tmp_path, [
+        row(op="merge", pair="5", **dfd), row(op="merge", pair="8", variant="ballista", parallelism=4),
+        row(op="overlap", pair="1-2", **dfd),
+    ])
+    report.write_report(tmp_path)
+    sections = (tmp_path / "summary.md").read_text().split("\n## ")
+    noted = [s.split("\n")[0] for s in sections[1:] if "one CPU more than P" in s]
+    assert noted == ["merge 5"]

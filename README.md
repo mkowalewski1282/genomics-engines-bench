@@ -238,6 +238,13 @@ and the Ballista settings reported by `bench_client --version-info` are recorded
 `engine_versions`. A series measured for the thesis follows the [Run protocol](#run-protocol)
 (idle machine, no swap: a run with swap is invalid).
 
+### Preview of the engines comparison
+
+`bench/conf/engines_preview.yaml` runs `polars_bio`, `ballista`, `sail` and `datafusion_distributed` with
+the settings of the [engines comparison](#engines-comparison-series) on 14 of its scenarios (the larger
+inputs) at P = 1, 4, 8, three rounds, endpoint "compute" only: about two hours for a first picture of all
+engines measured together. Its results are not meant for the thesis.
+
 ### Index-broadcast series
 
 `bench/conf/index_broadcast.yaml` measures what it costs to send the index to the tasks instead of
@@ -476,7 +483,10 @@ index file mapped by every process and the strings (`Utf8View`), and differs in:
 - **the last phase of merge runs in the client's process on the system core, that is outside the P
   CPUs of the block, and may overlap in time with the first phase**; in Ballista it is a task of one
   of the P executors. There is no setting for it in datafusion-distributed 5.0. It matters most
-  where the first phase leaves many rows (merge of dataset 5: 1.63 M result rows). In
+  where the first phase leaves many rows (merge of dataset 5: 1.63 M result rows): in a trial of
+  2026-12-23 the client used 0.40 s of CPU time in a query of 4.63 s at P = 1 and 0.63 s in one of
+  2.37 s at P = 4, 7-9% on top of the P CPUs; for dataset 8 it was 0.05-0.06 s, about what starting the
+  client takes. `summary.md` shows it as `client CPU`, with a note under every table of merge. In
   `datafusion_distributed_parquet` that phase also writes the result file of merge;
 - planning runs in the client's process (in Ballista in the scheduler, on the same core). The
   connections are inside the time in both: this client connects to the workers, Ballista's to the

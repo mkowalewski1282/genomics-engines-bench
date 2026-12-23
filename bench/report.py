@@ -199,6 +199,11 @@ def _markdown(summary: pl.DataFrame) -> str:
                 f"{_fmt(r['median_disk_s'], '.3f')} | {_fmt(r['output_mib'], '.0f')} | "
                 f"{_fmt(r['peak_dirty_writeback_mib'], '.0f')} | {r['missing_reason'] or ''} |"
             )
+        if op == "merge" and part["variant"].str.starts_with("datafusion_distributed").any():
+            out += ["", "Merge has two phases: every worker merges its part, then one process joins the parts. "
+                        "In datafusion-distributed that process is the client, so this engine uses one CPU more "
+                        "than P here; in the other engines the last phase is one of the tasks on the P CPUs. The "
+                        "`client CPU` of its rows is the upper bound of that extra work."]
     return "\n".join(out) + "\n"
 
 

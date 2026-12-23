@@ -12,6 +12,7 @@ from bench.config import (
     check_data, load, parse, round_order,
 )
 from bench.data.datasets import DATASETS
+from bench.ops import OPS
 
 REPO = Path(__file__).resolve().parents[2]
 _DELETE = object()
@@ -527,6 +528,20 @@ def test_datafusion_distributed_configs_load():
     trial = load(REPO / "bench" / "conf" / "parquet_memory.yaml")
     assert memory.scenarios == trial.scenarios and memory.parallelism == trial.parallelism
     assert smoke.variants == memory.variants == ("datafusion_distributed", "datafusion_distributed_parquet")
+
+
+def test_engines_preview_config_loads():
+    """A short comparison of the four engines before the full series: its settings and skips, fewer
+    scenarios and rounds."""
+    cfg = load(REPO / "bench" / "conf" / "engines_preview.yaml")
+    series = load(REPO / "bench" / "conf" / "engines_compare.yaml")
+    assert cfg.variants == ("polars_bio", "ballista", "sail", "datafusion_distributed")
+    assert set(cfg.scenarios) < set(series.scenarios) and {s.op for s in cfg.scenarios} == set(OPS)
+    assert cfg.parallelism == (1, 4, 8) and (cfg.warmup, cfg.repeats, cfg.result_mode) == (1, 3, "a")
+    assert (cfg.settle_s, cfg.control_tolerance) == (series.settle_s, series.control_tolerance)
+    for block in blocks(cfg):
+        for s in cfg.scenarios:
+            assert bool(cfg.skip_reason(s, block)) == bool(series.skip_reason(s, block)), (s.id, block)
 
 
 def test_index_broadcast_config_loads():
