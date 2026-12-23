@@ -894,6 +894,26 @@ def test_dfd_log_metrics_include_index_build_time(laptop, tmp_path):
     assert dfd.log_metrics(dfd.log_mark()) == {}
 
 
+@pytest.mark.parametrize("receivers, copies", [((1,), 0), ((2,), 1), ((1, 2), 1)])
+def test_dfd_log_metrics_of_a_broadcast_index(receivers, copies, laptop, tmp_path):
+    """The index is built by worker 1; a copy received there does not go over the network. The slowest
+    receiver gives the time."""
+    dfd = engine("datafusion_distributed_broadcast", 2, laptop, tmp_path)
+    assert dfd.env_record()["BIO_INDEX_MODE"] == "broadcast" and "dfd_worker --host" not in dfd.env_record()
+    own_hosts = engine("datafusion_distributed_broadcast_hosts", 2, laptop, tmp_path)
+    assert own_hosts.env_record() == {**dfd.env_record(), "dfd_worker --host": "host-1..host-2"}
+    (tmp_path / "logs").mkdir()
+    mark = dfd.log_mark()
+    lines = [(1, "index_build_ms=250 index_rows=9 index_bytes=99")]
+    lines += [(k, f"index_receive_ms={k}0 index_bytes=99") for k in receivers]
+    for k, line in lines:
+        with (tmp_path / "logs" / f"worker_{k}.log").open("a") as log:
+            log.write(f"INFO genomics_interval_kernels::index_build: {line}\n")
+    assert dfd.log_metrics(mark) == {
+        "index_build_s": 0.25, "index_receive_s": max(receivers) / 100, "index_network_copies": copies,
+    }
+
+
 def test_dfd_explain_command(laptop, tmp_path, monkeypatch):
     _fake_workers(monkeypatch)
     dfd = engine("datafusion_distributed", 2, laptop, tmp_path)

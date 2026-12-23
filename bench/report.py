@@ -32,6 +32,9 @@ VARIANT_STYLE = {
     "sail_stream_py": ("#7a9a1f", ">"),
     "sail_flight_py": ("#3f8f3f", "*"),
     "datafusion_distributed": ("#b83dba", "8"),
+    # Only in the series index_broadcast, next to the one above (stars with six and four points).
+    "datafusion_distributed_broadcast": ("#4a3b00", (6, 1, 0)),
+    "datafusion_distributed_broadcast_hosts": ("#b08d00", (4, 1, 0)),
     # Write Parquet: a darker shade of the engine's colour, a marker of its own.
     "polars_bio_parquet": ("#1a4f99", "h"),
     "ballista_parquet": ("#a8471d", "p"),
@@ -103,6 +106,8 @@ def summarize(runs: pl.DataFrame) -> pl.DataFrame:
             valid_t.median().alias("median_s"),
             valid_t.min().alias("min_s"),
             valid_t.max().alias("max_s"),
+            (pl.col("extra").str.json_path_match("$.client_cpu_s").cast(pl.Float64).filter(pl.col("valid")).median()
+             .alias("client_cpu_s")),
             (pl.col("peak_rss_sum").filter(pl.col("valid")).median() / 2**20).alias("peak_rss_sum_mib"),
             (pl.col("peak_pss_sum").filter(pl.col("valid") & (pl.col("pss_samples") >= MIN_PSS_SAMPLES)).median()
              / 2**20).alias("peak_pss_sum_mib"),
@@ -137,7 +142,7 @@ def summarize(runs: pl.DataFrame) -> pl.DataFrame:
         )
         .select(
             "op", "pair", "variant", "parallelism", "smt", "n_valid", "median_s", "min_s", "max_s",
-            "speedup_self", "speedup_vs_polars_bio_1", "peak_rss_sum_mib", "peak_pss_sum_mib", "median_disk_s",
+            "speedup_self", "speedup_vs_polars_bio_1", "client_cpu_s", "peak_rss_sum_mib", "peak_pss_sum_mib", "median_disk_s",
             "output_mib", "peak_dirty_writeback_mib", "missing_reason",
         )
         .sort(
@@ -170,23 +175,66 @@ def _markdown(summary: pl.DataFrame) -> str:
         "closed, and `to disk` adds the time of `sync` after it. No variant keeps the result after "
         "the run. The speedup vs polars-bio compares a write Parquet variant with "
         "polars_bio_parquet, the others with polars_bio.",
+        "",
+        "`client CPU` - the CPU time of the client process of a run, from its start to its end (so with "
+        "its start-up). The client of Ballista, Sail and datafusion-distributed runs outside the P CPUs "
+        "of the row; that of polars-bio is the engine itself. In merge the client of "
+        "datafusion-distributed also computes the last phase, which in Ballista and Sail runs on the P "
+        "CPUs: there its CPU time is work the other engines do within P.",
     ]
     for (op, pair), part in summary.group_by(["op", "pair"], maintain_order=True):
         out += ["", f"## {op} {pair}", ""]
         out.append("| variant | endpoint | P | n valid | median [s] | min [s] | max [s] | speedup (self) | "
-                   "speedup vs polars-bio P=1 | peak RSS sum [MiB] | peak PSS sum [MiB] | to disk [s] | "
+                   "speedup vs polars-bio P=1 | client CPU [s] | peak RSS sum [MiB] | peak PSS sum [MiB] | to disk [s] | "
                    "files [MiB] | Dirty+Writeback [MiB] | note |")
-        out.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+        out.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
         for r in part.iter_rows(named=True):
             p = f"{r['parallelism']}{'*' if r['smt'] else ''}"
             out.append(
                 f"| {r['variant']} | {VARIANT_ENDPOINT.get(r['variant'], '-')} | {p} | {r['n_valid']} | {_fmt(r['median_s'], '.3f')} | "
                 f"{_fmt(r['min_s'], '.3f')} | {_fmt(r['max_s'], '.3f')} | "
                 f"{_fmt(r['speedup_self'], '.2f')} | {_fmt(r['speedup_vs_polars_bio_1'], '.2f')} | "
+                f"{_fmt(r['client_cpu_s'], '.2f')} | "
                 f"{_fmt(r['peak_rss_sum_mib'], '.0f')} | {_fmt(r['peak_pss_sum_mib'], '.0f')} | "
                 f"{_fmt(r['median_disk_s'], '.3f')} | {_fmt(r['output_mib'], '.0f')} | "
                 f"{_fmt(r['peak_dirty_writeback_mib'], '.0f')} | {r['missing_reason'] or ''} |"
             )
+        if op == "merge" and part["variant"].str.starts_with("datafusion_distributed").any():
+            out += ["", "Merge has two phases: every worker merges its part, then one process joins the parts. "
+                        "In datafusion-distributed that process is the client, so this engine uses one CPU more "
+                        "than P here; in the other engines the last phase is one of the tasks on the P CPUs. The "
+                        "`client CPU` of its rows is the upper bound of that extra work."]
+    return "\n".join(out) + "\n"
+
+
+def index_section(runs: pl.DataFrame) -> str:
+    """The index in a series in which it was sent to the tasks (index mode broadcast): medians over the
+    valid measured runs of every cell with an index, and how many copies crossed the network - a range
+    when the runs of a cell differ. Empty for other series."""
+    cells: dict[tuple, list[dict]] = {}
+    for r in runs.filter(pl.col("valid") & ~pl.col("is_warmup") & ~pl.col("is_control") & ~pl.col("is_reference")).iter_rows(named=True):
+        index = json.loads(r["extra"] or "{}")
+        if "index_build_s" in index:
+            cells.setdefault((r["op"], r["pair"], r["variant"], r["parallelism"]), []).append(index)
+    if not any("index_receive_s" in index for cell in cells.values() for index in cell):
+        return ""
+    out = [
+        "", "## Index sent to the tasks", "",
+        "`build`: building the index, with the common file also writing and mapping it, otherwise handing "
+        "over its last chunk; `receive`: from the first received chunk to the checked file, of the slowest "
+        "receiver; the two overlap. `copies`: copies of the index that left the worker that built it.",
+        "",
+        "| scenario | variant | P | build [s] | receive [s] | copies |", "|---|---|---|---|---|---|",
+    ]
+    order = {v: i for i, v in enumerate(VARIANT_ORDER)}
+    for (op, pair, variant, p), cell in sorted(cells.items(), key=lambda c: (c[0][:2], order.get(c[0][2], 99), c[0][3])):
+        def median(name: str) -> float | None:
+            return pl.Series([index[name] for index in cell if name in index], dtype=pl.Float64).median()
+
+        copies = sorted({index["index_network_copies"] for index in cell if "index_network_copies" in index})
+        text = "-" if not copies else str(copies[0]) if len(copies) == 1 else f"{copies[0]}-{copies[-1]}"
+        out.append(f"| {op} {pair} | {variant} | {p} | {_fmt(median('index_build_s'), '.3f')} | "
+                   f"{_fmt(median('index_receive_s'), '.3f')} | {text} |")
     return "\n".join(out) + "\n"
 
 
@@ -237,9 +285,10 @@ def _plot(part: pl.DataFrame, op: str, pair: str, path: Path) -> None:
 
 def write_report(series_dir: Path) -> list[Path]:
     """Write summary.md, summary.csv and plots/<op>_<pair>.png; return the list of files."""
-    summary = summarize(load_runs(series_dir))
+    runs = load_runs(series_dir)
+    summary = summarize(runs)
     md, csv = series_dir / "summary.md", series_dir / "summary.csv"
-    md.write_text(_markdown(summary), encoding="utf-8")
+    md.write_text(_markdown(summary) + index_section(runs), encoding="utf-8")
     summary.write_csv(csv)
     plots = series_dir / "plots"
     plots.mkdir(exist_ok=True)

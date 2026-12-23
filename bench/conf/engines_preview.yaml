@@ -1,0 +1,38 @@
+# A first picture of the four engines measured together, before the full series engines_compare.yaml:
+# the same settings, 14 of its 31 scenarios (the larger inputs of every operation), P = 1, 4 and 8, three
+# rounds instead of five, only the endpoint "compute" (the clock stops when the result is computed; the
+# client has the number of rows, the result is written nowhere). Not for the thesis.
+#   uv run python -m bench.orchestrator bench/conf/engines_preview.yaml \
+#       --swap-reset "sudo -n /usr/local/sbin/reset-swap"
+# Release builds, the RAM checklist as for engines_compare.yaml.
+# Report: uv run python -m bench.report bench/results/engines_preview/<time>
+# Runs: 4 variants x 3 values of P = 12 blocks of 2*3 control runs + (1 warm-up + 3 rounds) x 14
+# scenarios = 62 runs each, 744 in all (4 fewer with the skip), and the reference runs.
+series: engines_preview
+scenarios:
+  - {op: overlap, pair: "3-7"}
+  - {op: overlap, pair: "7-8"}
+  - {op: overlap, pair: "8-7"}
+  - {op: nearest, pair: "3-7"}
+  - {op: nearest, pair: "7-8"}
+  - {op: nearest, pair: "8-7"}
+  - {op: coverage, pair: "3-7"}
+  - {op: coverage, pair: "7-8"}
+  - {op: coverage, pair: "8-7"}
+  - {op: subtract, pair: "3-7"}
+  - {op: subtract, pair: "7-8"}
+  - {op: subtract, pair: "5-1"}
+  - {op: merge, dataset: 5}
+  - {op: merge, dataset: 8}
+variants: [polars_bio, ballista, sail, datafusion_distributed]
+parallelism: [1, 4, 8]
+repeats: 3
+warmup: 1
+control_repeats: 3
+# Pause before every run: lets WSL2 return memory to the host, which reduces control-run noise.
+settle_s: 3.0
+seed: 20261224
+result_mode: a
+skip:
+  - {variant: polars_bio, scenario: overlap/7-8, parallelism: 8,
+     reason: "memory trial of index_once: swapped out 7.3·10^2 MB and hit the memory guard at P = 8 on 5 GB"}

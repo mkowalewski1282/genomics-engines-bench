@@ -22,6 +22,7 @@ import itertools
 import json
 import os
 import platform
+import resource
 import re
 import shlex
 import shutil
@@ -105,6 +106,9 @@ class Outcome:
     stderr: str
     killed: str | None
     wall_s: float
+    #: CPU time (user + system) of the runner and of the child processes it waited for, from its start
+    #: to its end.
+    cpu_s: float
 
 
 @dataclass
@@ -237,6 +241,12 @@ def _settle(seconds: float) -> None:
     time.sleep(seconds)
 
 
+def _children_cpu_s() -> float:
+    """CPU time of the finished child processes this process has waited for."""
+    usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return usage.ru_utime + usage.ru_stime
+
+
 def execute(command: Command, *, timeout_s: float, mem_floor: int, probe: Probe, scratch: Path,
             dead: Callable[[], list[str]] = lambda: [],
             sample: Callable[[int], None] | None = None) -> Outcome:
@@ -248,6 +258,7 @@ def execute(command: Command, *, timeout_s: float, mem_floor: int, probe: Probe,
     group at the start and then every PSS_INTERVAL_S."""
     out_path, err_path = scratch / "stdout.txt", scratch / "stderr.txt"
     killed: str | None = None
+    cpu_before = _children_cpu_s()
     t0 = time.monotonic()
     with out_path.open("w") as out, err_path.open("w") as err:
         proc = subprocess.Popen(
@@ -289,6 +300,8 @@ def execute(command: Command, *, timeout_s: float, mem_floor: int, probe: Probe,
         err_path.read_text(errors="replace"),
         killed,
         time.monotonic() - t0,
+        # The engine processes are not among the finished children: they run on.
+        _children_cpu_s() - cpu_before,
     )
 
 
@@ -614,7 +627,7 @@ class _Series:
             reasons.append(f"process {', '.join(dead)} exited during the run")
         logged = engine.log_metrics(mark)
         broadcast = logged.pop("broadcast_bytes", None)
-        extra = {**report["extra"], **logged} if report else None
+        extra = {**report["extra"], **logged, "client_cpu_s": round(outcome.cpu_s, 3)} if report else None
         measured = {
             "valid": not reasons,
             "invalid_reason": "; ".join(reasons) or None,

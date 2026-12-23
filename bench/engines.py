@@ -37,7 +37,8 @@ from pathlib import Path
 
 from bench import logscan
 from bench.config import (
-    DFD_VARIANTS, PARQUET_VARIANTS, SAIL_TRANSPORT, SAIL_VARIANTS, VARIANT_DELIVERY, VARIANT_ENV, Scenario,
+    DFD_OWN_HOSTS, DFD_VARIANTS, PARQUET_VARIANTS, SAIL_TRANSPORT, SAIL_VARIANTS, VARIANT_DELIVERY,
+    VARIANT_ENV, Scenario,
 )
 from bench.cpus import CpuLayout, control_cpus, cpus_for
 from bench.data.datasets import resolve
@@ -682,14 +683,16 @@ class DatafusionDistributedEngine:
     plans the query, sends the tasks to the workers of DFD_WORKERS (task k to worker k mod P) and
     computes the last phase of merge. BIO_TARGET_PARTITIONS = the number of tasks = P (at least
     DFD_MIN_TASKS). BIO_INDEX_DIR: one directory for all processes and the client, on the tmpfs
-    INDEX_TMPFS (otherwise a temporary directory), removed on stop, as in BallistaEngine."""
+    INDEX_TMPFS (otherwise a temporary directory), removed on stop, as in BallistaEngine. With
+    `own_hosts` every worker has a host name and receives its own copy of a broadcast index."""
 
     supports_result_modes = True
 
     def __init__(self, parallelism: int, cpus, *, system, profile: str, data_root: Path, log_dir: Path,
-                 variant_env: dict[str, str], parquet: bool = False):
+                 variant_env: dict[str, str], parquet: bool = False, own_hosts: bool = False):
         self.cpus, self.system = tuple(cpus), tuple(system)
         _require_cpus(parallelism, self.cpus)
+        self.own_hosts = own_hosts
         self.parallelism, self.profile = parallelism, profile
         self.data_root, self.log_dir = data_root, log_dir
         self.variant_env = dict(variant_env)
@@ -703,7 +706,8 @@ class DatafusionDistributedEngine:
         self._index_tmp: Path | None = None
 
     def env_record(self) -> dict[str, str]:
-        return {k: self.env[k] for k in ("BIO_TARGET_PARTITIONS", *self.variant_env)}
+        hosts = {"dfd_worker --host": f"host-1..host-{self.parallelism}"} if self.own_hosts else {}
+        return {**{k: self.env[k] for k in ("BIO_TARGET_PARTITIONS", *self.variant_env)}, **hosts}
 
     def start(self) -> None:
         """Start the workers; after a failed start (a port taken in the meantime) start again, on new
@@ -726,8 +730,10 @@ class DatafusionDistributedEngine:
             ports = [free_port() for _ in self.cpus]
             for k, (cpu, port) in enumerate(zip(self.cpus, ports), start=1):
                 with self._log(k).open("a") as log:
+                    host = ["--host", f"host-{k}"] if self.own_hosts else []
                     self.procs[f"worker_{k}"] = subprocess.Popen(
-                        [*taskset((cpu,)), str(dfd_binary("dfd_worker", self.profile)), "--listen", f"127.0.0.1:{port}"],
+                        [*taskset((cpu,)), str(dfd_binary("dfd_worker", self.profile)), "--listen", f"127.0.0.1:{port}",
+                         *host],
                         cwd=DFD_DIR, env=self.env, stdout=log, stderr=subprocess.STDOUT,
                     )
             for k, port in enumerate(ports, start=1):
@@ -776,7 +782,16 @@ class DatafusionDistributedEngine:
         return logscan.mark(self._log(k) for k in range(1, self.parallelism + 1))
 
     def log_metrics(self, mark: dict[Path, int]) -> dict:
-        return _index_metrics(logscan.text_since(mark))
+        """The index build time and, for a broadcast index, the time it was received in (the slowest
+        receiver) and the number of copies that went over the network: a task on the worker that built
+        the index gets the chunks in memory."""
+        metrics = _index_metrics(logscan.text_since(mark))
+        logs = {log: logscan.text_since({log: offset}) for log, offset in mark.items()}
+        built = {log for log, text in logs.items() if logscan.index_build_s(text) is not None}
+        received = {log: s for log, text in logs.items() if (s := logscan.index_receive_s(text)) is not None}
+        if received:
+            metrics |= {"index_receive_s": max(received.values()), "index_network_copies": len(set(received) - built)}
+        return metrics
 
     def server_pids(self) -> dict[str, int]:
         return {name: proc.pid for name, proc in self.procs.items()}
@@ -809,7 +824,7 @@ def make_engine(variant: str, parallelism: int, *, layout: CpuLayout, data_root:
         return DatafusionDistributedEngine(
             parallelism, cpus_for(layout, parallelism), system=layout.system, profile=profile,
             data_root=data_root, log_dir=log_dir, variant_env=DFD_VARIANTS[variant],
-            parquet=variant in PARQUET_VARIANTS,
+            parquet=variant in PARQUET_VARIANTS, own_hosts=variant in DFD_OWN_HOSTS,
         )
     if variant in SAIL_VARIANTS:
         return SailEngine(
