@@ -93,6 +93,9 @@ control_repeats: 10
 settle_s: 3.0
 seed: 20261203
 result_mode: a
+# No cell of datafusion-distributed is skipped: in its memory trial (datafusion_distributed_memory,
+# 2026-12-23) and in the smoke run of every scenario no run swapped or met the memory guard; the largest
+# peak PSS of its processes was 1.78 GiB (nearest 7-8 at P = 4), 0.70 GiB for overlap 7-8 at P = 8.
 skip:
   - {variant: polars_bio, scenario: overlap/7-8, parallelism: 8,
      reason: "memory trial of index_once: swapped out 7.3·10^2 MB and hit the memory guard at P = 8 on 5 GB"}

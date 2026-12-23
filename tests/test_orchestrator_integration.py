@@ -7,7 +7,8 @@ Reference result: polars-bio on 1 partition. With polars-bio 0.36 all runs are e
 valid, including polars-bio on multiple partitions, which in 0.28 computed merge and subtract
 separately in each partition (bug #372, fixed in 0.29.0).
 
-Requires the ballista_node and bench_client binaries (debug). Swap is excluded from the criteria
+Requires the binaries of Ballista (ballista_node, bench_client) and datafusion-distributed
+(dfd_worker, dfd_bench_client), debug. Swap is excluded from the criteria
 (pswpout and pswpin replaced by a constant): its detection is covered by unit tests, and here an
 accidental swap by another application must not cause false failures."""
 

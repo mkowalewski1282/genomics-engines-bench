@@ -18,9 +18,9 @@ the run fails; so does a difference between the received rows and the rows the t
 Time: `t_total_s` is bench_client's own (monotonic) time of the query, from just before it sends
 the query to the query's end. A task ends only after this receiver has answered its stream, so
 the last batch is received before the query ends: the query's end is the later of the two
-events, as with bench_client's built-in receiver. The start of the bench_client process and its
-connection to the cluster are excluded, as process start-up and imports are in the polars-bio
-runner. `phases.first_batch_s`, `phases.last_batch_s`: the first and the last received batch,
+events, as with bench_client's built-in receiver. The start of the bench_client process is
+excluded, as process start-up and imports are in the polars-bio runner; its connections to the
+cluster are not (Ballista connects while the query runs). `phases.first_batch_s`, `phases.last_batch_s`: the first and the last received batch,
 placed on the wall clock of the host from `extra.t_submit_unix` (bench_client's wall-clock
 instant of sending the query; no batches → t_total_s); `extra.clock_skew` is true when the last
 batch lands more than 10 ms after the query's end, i.e. the wall clock stepped during the run. Peak memory: this process (VmHWM, reset before bench_client starts) plus
