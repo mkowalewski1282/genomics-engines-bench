@@ -1044,6 +1044,21 @@ def _alive(pid: int) -> bool:
     return state != "Z"
 
 
+def test_execute_measures_the_cpu_time_of_the_runner(tmp_path):
+    """The CPU time of the runner and of the children it waited for, not the time it slept, and not the
+    CPU time of an earlier run."""
+    burn = "import time\nwhile time.process_time() < 0.5: pass"
+    child = f"import subprocess, sys; subprocess.run([sys.executable, '-c', {burn!r}])"
+
+    def cpu_s(code: str) -> float:
+        command = Command([sys.executable, "-c", code], dict(os.environ), tmp_path)
+        return orch.execute(command, timeout_s=30, mem_floor=0, probe=probe(), scratch=tmp_path).cpu_s
+
+    assert 0.5 <= cpu_s(burn) < 1.5
+    assert 0.5 <= cpu_s(child) < 1.5
+    assert cpu_s("import time; time.sleep(0.7)") < 0.4
+
+
 def test_execute_kills_what_the_runner_left_behind(tmp_path):
     """A runner that exits while its child still runs (the Python flight runner killed alone,
     bench_client still running): the child must not live on into the next run."""

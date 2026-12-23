@@ -129,7 +129,7 @@ def test_summary_names_the_endpoint_of_every_variant(tmp_path):
         "op": ["overlap", "overlap"], "pair": ["1-2", "1-2"], "variant": ["ballista", "sail_stream_py"],
         "parallelism": [2, 2], "smt": [False, False], "n_valid": [5, 5], "median_s": [0.1, 0.2],
         "min_s": [0.1, 0.2], "max_s": [0.1, 0.2], "speedup_self": [1.0, 1.0],
-        "speedup_vs_polars_bio_1": [1.0, 1.0], "missing_reason": [None, None],
+        "speedup_vs_polars_bio_1": [1.0, 1.0], "client_cpu_s": [0.1, None], "missing_reason": [None, None],
         "peak_rss_sum_mib": [100.0, 200.0], "peak_pss_sum_mib": [None, 150.0],
         "median_disk_s": [None, None], "output_mib": [None, None], "peak_dirty_writeback_mib": [None, None],
     })
@@ -263,3 +263,21 @@ def test_summary_shows_the_times_and_copies_of_a_broadcast_index(tmp_path):
 def test_series_without_a_broadcast_index_has_no_such_section():
     runs = frame([row(extra=json.dumps({"index_build_s": 0.3})), row(extra=None)])
     assert report.index_section(runs) == ""
+
+
+def test_summary_shows_the_cpu_time_of_the_client(tmp_path):
+    """The median over the valid measured runs; a run of an older series has none."""
+    dfd = dict(op="merge", pair="5", variant="datafusion_distributed", parallelism=4)
+    rows = [
+        *(row(**dfd, rep=i, t_total_s=2.0, extra=json.dumps({"client_cpu_s": s})) for i, s in enumerate((0.4, 0.6, 0.5), 1)),
+        row(**dfd, rep=4, valid=False, extra=json.dumps({"client_cpu_s": 9.0})),
+        row(op="merge", pair="5", variant="ballista", parallelism=4, extra=json.dumps({"index_build_s": 1.0})),
+    ]
+    summary = report.summarize(frame(rows))
+    assert cell(summary, "datafusion_distributed", 4)["client_cpu_s"] == 0.5
+    assert cell(summary, "ballista", 4)["client_cpu_s"] is None
+    _write_jsonl(tmp_path, rows)
+    report.write_report(tmp_path)
+    text = (tmp_path / "summary.md").read_text()
+    assert "| client CPU [s] |" in text
+    assert "merge" in text[text.index("`client CPU`"):text.index("## merge 5")]

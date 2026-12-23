@@ -106,6 +106,8 @@ def summarize(runs: pl.DataFrame) -> pl.DataFrame:
             valid_t.median().alias("median_s"),
             valid_t.min().alias("min_s"),
             valid_t.max().alias("max_s"),
+            (pl.col("extra").str.json_path_match("$.client_cpu_s").cast(pl.Float64).filter(pl.col("valid")).median()
+             .alias("client_cpu_s")),
             (pl.col("peak_rss_sum").filter(pl.col("valid")).median() / 2**20).alias("peak_rss_sum_mib"),
             (pl.col("peak_pss_sum").filter(pl.col("valid") & (pl.col("pss_samples") >= MIN_PSS_SAMPLES)).median()
              / 2**20).alias("peak_pss_sum_mib"),
@@ -140,7 +142,7 @@ def summarize(runs: pl.DataFrame) -> pl.DataFrame:
         )
         .select(
             "op", "pair", "variant", "parallelism", "smt", "n_valid", "median_s", "min_s", "max_s",
-            "speedup_self", "speedup_vs_polars_bio_1", "peak_rss_sum_mib", "peak_pss_sum_mib", "median_disk_s",
+            "speedup_self", "speedup_vs_polars_bio_1", "client_cpu_s", "peak_rss_sum_mib", "peak_pss_sum_mib", "median_disk_s",
             "output_mib", "peak_dirty_writeback_mib", "missing_reason",
         )
         .sort(
@@ -173,19 +175,26 @@ def _markdown(summary: pl.DataFrame) -> str:
         "closed, and `to disk` adds the time of `sync` after it. No variant keeps the result after "
         "the run. The speedup vs polars-bio compares a write Parquet variant with "
         "polars_bio_parquet, the others with polars_bio.",
+        "",
+        "`client CPU` - the CPU time of the client process of a run, from its start to its end (so with "
+        "its start-up). The client of Ballista, Sail and datafusion-distributed runs outside the P CPUs "
+        "of the row; that of polars-bio is the engine itself. In merge the client of "
+        "datafusion-distributed also computes the last phase, which in Ballista and Sail runs on the P "
+        "CPUs: there its CPU time is work the other engines do within P.",
     ]
     for (op, pair), part in summary.group_by(["op", "pair"], maintain_order=True):
         out += ["", f"## {op} {pair}", ""]
         out.append("| variant | endpoint | P | n valid | median [s] | min [s] | max [s] | speedup (self) | "
-                   "speedup vs polars-bio P=1 | peak RSS sum [MiB] | peak PSS sum [MiB] | to disk [s] | "
+                   "speedup vs polars-bio P=1 | client CPU [s] | peak RSS sum [MiB] | peak PSS sum [MiB] | to disk [s] | "
                    "files [MiB] | Dirty+Writeback [MiB] | note |")
-        out.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+        out.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
         for r in part.iter_rows(named=True):
             p = f"{r['parallelism']}{'*' if r['smt'] else ''}"
             out.append(
                 f"| {r['variant']} | {VARIANT_ENDPOINT.get(r['variant'], '-')} | {p} | {r['n_valid']} | {_fmt(r['median_s'], '.3f')} | "
                 f"{_fmt(r['min_s'], '.3f')} | {_fmt(r['max_s'], '.3f')} | "
                 f"{_fmt(r['speedup_self'], '.2f')} | {_fmt(r['speedup_vs_polars_bio_1'], '.2f')} | "
+                f"{_fmt(r['client_cpu_s'], '.2f')} | "
                 f"{_fmt(r['peak_rss_sum_mib'], '.0f')} | {_fmt(r['peak_pss_sum_mib'], '.0f')} | "
                 f"{_fmt(r['median_disk_s'], '.3f')} | {_fmt(r['output_mib'], '.0f')} | "
                 f"{_fmt(r['peak_dirty_writeback_mib'], '.0f')} | {r['missing_reason'] or ''} |"

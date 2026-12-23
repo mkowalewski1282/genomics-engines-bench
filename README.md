@@ -596,16 +596,16 @@ in Windows (and limit memory with `memory=` in `.wslconfig`); on native Linux ru
 `bench.report` writes one section per scenario (`## <op> <pair>`, or `## merge <dataset>`) with a
 table:
 
-| variant | endpoint | P | n valid | median [s] | min [s] | max [s] | speedup (self) | speedup vs polars-bio P=1 | peak RSS sum [MiB] | peak PSS sum [MiB] | to disk [s] | files [MiB] | Dirty+Writeback [MiB] | note |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| polars_bio | compute, in-process Python | 1 | 1 | 1.084 | 1.084 | 1.084 | 1.00 | 1.00 | 461 | 449 | - | - | - |  |
-| ballista | compute | 1 | 1 | 1.068 | 1.068 | 1.068 | 1.00 | 1.01 | 382 | 342 | - | - | - |  |
-| ballista | compute | 4 | 1 | 0.583 | 0.583 | 0.583 | 1.83 | 1.86 | 789 | 303 | - | - | - |  |
-| sail | compute | 4 | 1 | 0.565 | 0.565 | 0.565 | - | 1.92 | 784 | 691 | - | - | - |  |
+| variant | endpoint | P | n valid | median [s] | min [s] | max [s] | speedup (self) | speedup vs polars-bio P=1 | client CPU [s] | peak RSS sum [MiB] | peak PSS sum [MiB] | to disk [s] | files [MiB] | Dirty+Writeback [MiB] | note |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| polars_bio | compute, in-process Python | 1 | 1 | 1.084 | 1.084 | 1.084 | 1.00 | 1.00 | - | 461 | 449 | - | - | - |  |
+| ballista | compute | 1 | 1 | 1.068 | 1.068 | 1.068 | 1.00 | 1.01 | - | 382 | 342 | - | - | - |  |
+| ballista | compute | 4 | 1 | 0.583 | 0.583 | 0.583 | 1.83 | 1.86 | - | 789 | 303 | - | - | - |  |
+| sail | compute | 4 | 1 | 0.565 | 0.565 | 0.565 | - | 1.92 | - | 784 | 691 | - | - | - |  |
 
 The rows above are abridged from a smoke series (nearest 3-7, one run per cell, 2026-12-11; the
 other variants and P values are left out). They only show the shape of the table and are not
-results. The memory columns of `ballista` at P = 4 show the difference between the two measures:
+results (`client CPU` was not measured then). The memory columns of `ballista` at P = 4 show the difference between the two measures:
 the scheduler and the four executors share pages (the `ballista_node` binary they all run, the
 index file the executors map), which the sum of peak RSS counts once per process and the sum of
 PSS once.
@@ -623,6 +623,12 @@ PSS once.
 - `speedup vs polars-bio P=1`: the single-threaded polars-bio median divided by this row's median.
   Below 1.00 means slower than one polars-bio thread. The write Parquet variants are compared with
   `polars_bio_parquet` at P = 1, the others with `polars_bio`.
+- `client CPU`: median over the valid runs of `extra.client_cpu_s`, the CPU time (user + system) of the
+  client process and of the children it waited for, from its start to its end, start-up included. The
+  clients of Ballista, Sail and datafusion-distributed run on the system core, outside the P CPUs; the
+  client of polars-bio is the engine, so its value is the CPU time of the whole computation. It matters
+  for merge: the client of datafusion-distributed computes the last phase, which in the other two engines
+  is a task on the P CPUs. `-` for series measured before 2026-12-23.
 - `to disk`, `files` (write Parquet only), `Dirty+Writeback`: medians over the valid runs of
   `t_total_s + sync_s` (the time until the files are on the disk), of the size of the result
   files in MiB, and of the peak of the system's `Dirty + Writeback` in MiB (below; sampled in
