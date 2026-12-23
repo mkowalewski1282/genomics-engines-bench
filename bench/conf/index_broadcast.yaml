@@ -1,0 +1,59 @@
+# What sending the index costs, in datafusion-distributed, in three variants (bench/config.py,
+# DFD_VARIANTS):
+#   datafusion_distributed                  the index built once into a file that all workers map;
+#   datafusion_distributed_broadcast        built once by a task of its own and handed to the probe tasks;
+#                                           one of them writes the bytes to a file the others map: one copy
+#                                           per machine. That task asks first, so it usually runs on the
+#                                           worker that built the index and the bytes do not cross the
+#                                           network (extra.index_network_copies): the price of the mechanism;
+#   datafusion_distributed_broadcast_hosts  every worker counts as a host of its own and receives a copy:
+#                                           P - 1 of them over the (loopback) network from one worker on
+#                                           one CPU, as in a cluster of P hosts without a shared file system.
+#   uv run python -m bench.orchestrator bench/conf/index_broadcast.yaml \
+#       --swap-reset "sudo -n /usr/local/sbin/reset-swap"
+# Release builds, the RAM checklist as for engines_compare.yaml.
+# Report: uv run python -m bench.report bench/results/index_broadcast/<time>
+#
+# The clock stops after the last summary row; the client then has only the number of rows, the result is
+# written nowhere (result mode A, as in engines_compare.yaml). Per run: extra.index_build_s (in the
+# broadcast: building the index and handing over its last chunk), extra.index_receive_s (the slowest
+# receiver) and extra.index_network_copies.
+#
+# Scenarios: the four operations with an index on the pairs with the largest inputs. The size of the
+# index file decides what a copy costs: nearest 7-8 797 MB, nearest 3-7 96 MB, overlap 7-8 and 8-7
+# 53 MB, subtract 3-7 3 MB, coverage 7-8 0.3 MB. Merge has no index. P = 1 is left out: one worker would
+# send the index to itself.
+# Runs: 3 variants x 3 values of P = 9 blocks of 2*10 control runs + (1 warm-up + 5 rounds) x 16
+# scenarios (fewer with the skips) = 1032 runs, and the reference runs.
+series: index_broadcast
+scenarios:
+  - {op: overlap, pair: "7-8"}
+  - {op: overlap, pair: "8-7"}
+  - {op: overlap, pair: "3-7"}
+  - {op: overlap, pair: "7-3"}
+  - {op: nearest, pair: "7-8"}
+  - {op: nearest, pair: "8-7"}
+  - {op: nearest, pair: "3-7"}
+  - {op: nearest, pair: "7-3"}
+  - {op: coverage, pair: "7-8"}
+  - {op: coverage, pair: "8-7"}
+  - {op: coverage, pair: "3-7"}
+  - {op: coverage, pair: "7-3"}
+  - {op: subtract, pair: "7-8"}
+  - {op: subtract, pair: "8-7"}
+  - {op: subtract, pair: "3-7"}
+  - {op: subtract, pair: "7-3"}
+variants: [datafusion_distributed, datafusion_distributed_broadcast, datafusion_distributed_broadcast_hosts]
+parallelism: [2, 4, 8]
+repeats: 5
+warmup: 1
+control_repeats: 10
+# Pause before every run: lets WSL2 return memory to the host, which reduces control-run noise.
+settle_s: 3.0
+seed: 20261223
+result_mode: a
+skip:
+  - {variant: datafusion_distributed_broadcast_hosts, scenario: nearest/7-8, parallelism: 4,
+     reason: "4 copies of an index file of 797 MB are 3.2 GB in /dev/shm, which has 2.5 GB on this machine"}
+  - {variant: datafusion_distributed_broadcast_hosts, scenario: nearest/7-8, parallelism: 8,
+     reason: "8 copies of an index file of 797 MB are 6.4 GB on a machine with 5 GB"}

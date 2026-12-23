@@ -24,7 +24,7 @@ import yaml
 
 from bench import metrics, preflight
 from bench import orchestrator as orch
-from bench.config import PARQUET_VARIANTS, VARIANTS, parse
+from bench.config import DFD_OWN_HOSTS, DFD_VARIANTS, PARQUET_VARIANTS, VARIANTS, parse
 from bench.cpus import control_cpus, cpus_for, read_layout, uses_smt
 from bench.data.datasets import DATASETS
 from bench.engines import CONTROL_VARIANT, REFERENCE_VARIANT
@@ -90,6 +90,8 @@ def test_rows_record_parallelism_cpus_and_smt(series):
         ("sail_parquet", 1), ("sail_parquet", 2),
         ("datafusion_distributed", 1), ("datafusion_distributed", 2),
         ("datafusion_distributed_parquet", 1), ("datafusion_distributed_parquet", 2),
+        ("datafusion_distributed_broadcast", 1), ("datafusion_distributed_broadcast", 2),
+        ("datafusion_distributed_broadcast_hosts", 1), ("datafusion_distributed_broadcast_hosts", 2),
     }
     for row in df.iter_rows(named=True):
         if row["variant"] == CONTROL_VARIANT:
@@ -119,6 +121,8 @@ def test_partitions_follow_variant_and_parallelism(series):
         ("ballista_parquet", 1): {2}, ("ballista_parquet", 2): {2},
         ("datafusion_distributed", 1): {2}, ("datafusion_distributed", 2): {2},
         ("datafusion_distributed_parquet", 1): {2}, ("datafusion_distributed_parquet", 2): {2},
+        ("datafusion_distributed_broadcast", 1): {2}, ("datafusion_distributed_broadcast", 2): {2},
+        ("datafusion_distributed_broadcast_hosts", 1): {2}, ("datafusion_distributed_broadcast_hosts", 2): {2},
     }
 
 
@@ -256,9 +260,12 @@ def test_datafusion_distributed_workers_are_measured(series):
     shuffle files (what the tasks exchange stays in memory)."""
     _, df = series
     rows = df.filter(pl.col("variant").str.starts_with("datafusion_distributed") & ~pl.col("is_control"))
-    assert set(rows["variant"]) == {"datafusion_distributed", "datafusion_distributed_parquet"}
+    assert set(rows["variant"]) == set(DFD_VARIANTS)
     for row in rows.iter_rows(named=True):
         workers = {f"worker_{k}" for k in range(1, row["parallelism"] + 1)}
         assert set(json.loads(row["peak_rss"])) == {"runner", *workers}, row
         assert row["shuffle_bytes"] is None
-        assert ("index_build_s" in json.loads(row["extra"])) == (row["op"] != "merge"), row
+        extra = json.loads(row["extra"])
+        assert ("index_build_s" in extra) == (row["op"] != "merge"), row
+        if row["variant"] in DFD_OWN_HOSTS and row["op"] != "merge":
+            assert extra["index_network_copies"] == row["parallelism"] - 1, row

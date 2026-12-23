@@ -238,6 +238,44 @@ and the Ballista settings reported by `bench_client --version-info` are recorded
 `engine_versions`. A series measured for the thesis follows the [Run protocol](#run-protocol)
 (idle machine, no swap: a run with swap is invalid).
 
+### Index-broadcast series
+
+`bench/conf/index_broadcast.yaml` measures what it costs to send the index to the tasks instead of
+sharing a file, in datafusion-distributed, on overlap, nearest, coverage and subtract of the pairs 7-8,
+8-7, 3-7 and 7-3 at P = 2, 4, 8 (merge has no index):
+
+| Variant | `BIO_INDEX_MODE` | Meaning |
+|---|---|---|
+| `datafusion_distributed` | `shared` | the first task builds the index into a file in a directory common to all workers; the others map it |
+| `datafusion_distributed_broadcast` | `broadcast` | a task of its own on worker 1 builds the index and hands it in chunks to the probe tasks; one of them writes them to a file, the others map it: one copy per machine |
+| `datafusion_distributed_broadcast_hosts` | `broadcast` | the same with every worker counted as a host of its own (`dfd_worker --host`): one copy per worker, P - 1 of them over the loopback network |
+
+The clock stops after the last summary row; the client then has the number of rows, and the result is
+written nowhere (result mode A). On one machine the workers have a common directory anyway, so the
+broadcast has nothing to win here: the series gives its price, and the mode is meant for a cluster whose
+hosts share no file system. The first of the two variants gives the price of the mechanism alone: the
+task that writes the file is the one that asks first, usually on the worker that built the index, where it
+gets the chunks in memory. The second one stands for a cluster of P hosts, with the difference that the
+copies share one memory and the loopback interface. All copies come from one worker on one CPU, over
+connections with the flow control datafusion-distributed 5.0 sets between workers (2 MB in flight per
+stream, 5 MB per connection), so its time grows with P. Neither is in the common series.
+
+Every run records in `extra`, and `summary.md` shows per cell (section "Index sent to the tasks"):
+
+- `index_build_s`: for `shared` building, writing and mapping the index; for `broadcast` building it and
+  handing over its last chunk;
+- `index_receive_s`: from the first received chunk to the checked file, partly at the same time as the
+  above; with several copies the slowest one;
+- `index_network_copies`: how many copies went to another worker than the one that built the index: P - 1
+  in `..._hosts`; in `datafusion_distributed_broadcast` usually 0, and 1 in a run in which a task of
+  another worker asked first (the report shows the range).
+
+```bash
+uv run python -m bench.orchestrator bench/conf/index_broadcast.yaml \
+    --swap-reset "sudo -n /usr/local/sbin/reset-swap"
+uv run python -m bench.report bench/results/index_broadcast/<timestamp>
+```
+
 ### Result-delivery variants
 
 In result mode A the `ballista` variants leave the result on the executors: the client gets one
@@ -475,7 +513,7 @@ A series is a list of blocks, one per (engine, P). Each block follows the same p
   the block is invalid (default tolerance 10%) and is repeated once; if the second attempt drifts
   too, it stays invalid. Fewer than half valid control runs at either end also invalidates the
   block.
-- **Index directory of Ballista and datafusion-distributed.** In index mode `shared` one process writes the index to a file
+- **Index directory of Ballista and datafusion-distributed.** In index modes `shared` and `broadcast` one process writes the index to a file
   that the others map (`BIO_INDEX_DIR`). The benchmark puts that directory on the tmpfs
   `/dev/shm` (in the block's temporary directory on a system without it), so the file stays in
   memory and never goes to disk. On ext4 the index file of nearest 7-8 (797 MB) was larger than
@@ -574,7 +612,8 @@ PSS once.
 
 - `variant`: `polars_bio`, `ballista`, `ballista_local`, `ballista_right`, `ballista_flight_py`,
   `ballista_flight_rs`, `sail` or `datafusion_distributed` (the Ballista variants of the [index-once
-  series](#index-once-series) differ only in their index settings, the
+  series](#index-once-series) differ only in their index settings, as do the two variants of the
+  [index-broadcast series](#index-broadcast-series), the
   [result-delivery variants](#result-delivery-variants) in how the result reaches the client).
 - `endpoint`: where the clock stops (`bench/config.py`, `VARIANT_ENDPOINT`).
 - `P`: the parallelism. A trailing `*` marks a point whose CPUs include SMT siblings.

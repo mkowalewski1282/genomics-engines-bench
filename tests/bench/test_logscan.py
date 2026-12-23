@@ -47,3 +47,15 @@ def test_logscan_reads_index_build_time():
     )
     assert logscan.index_build_s(text) == 0.12
     assert logscan.index_build_s("no index line") is None
+
+
+def test_logscan_reads_index_receive_time():
+    """Index mode broadcast: the task that wrote the received index to the file logs its time
+    (index_build.rs), which is not a build."""
+    text = (
+        "INFO genomics_interval_kernels::index_build: index_build_ms=900 index_rows=5 index_bytes=640\n"
+        "INFO genomics_interval_kernels::index_build: index_receive_ms=700 index_bytes=640\n"
+    )
+    assert logscan.index_receive_s(text) == 0.7
+    assert logscan.index_build_s(text) == 0.9
+    assert logscan.index_receive_s("index_build_ms=900 index_rows=5 index_bytes=640") is None

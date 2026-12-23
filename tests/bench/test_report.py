@@ -233,3 +233,33 @@ def test_dirty_writeback_median_uses_only_runs_long_enough_to_be_sampled():
         row(variant="sail_parquet", rep=2, t_total_s=2.0, sync_s=0.1, peak_dirty_writeback=3 * 2**20, pss_samples=4),
     ]
     assert cell(report.summarize(frame(rows)), "sail_parquet", 1)["peak_dirty_writeback_mib"] == 3.0
+
+
+def broadcast_rows():
+    """Three measured runs of a cell with the index sent to the tasks, one of them invalid, and the
+    variant with the common index file."""
+    base = dict(op="nearest", pair="3-7", parallelism=4)
+    sent = dict(base, variant="datafusion_distributed_broadcast")
+    extras = [(0.4, 0.2, 0, True), (0.6, 0.4, 1, True), (9.0, 9.0, 3, False)]
+    return [
+        row(**base, variant="datafusion_distributed", extra=json.dumps({"index_build_s": 0.3})),
+        *(row(**sent, rep=i, valid=valid, extra=json.dumps(
+            {"index_build_s": build, "index_receive_s": receive, "index_network_copies": copies}))
+          for i, (build, receive, copies, valid) in enumerate(extras)),
+        row(**sent, is_warmup=True, rep=0, extra=json.dumps({"index_build_s": 7.0, "index_receive_s": 7.0, "index_network_copies": 3})),
+    ]
+
+
+def test_summary_shows_the_times_and_copies_of_a_broadcast_index(tmp_path):
+    _write_jsonl(tmp_path, broadcast_rows())
+    report.write_report(tmp_path)
+    text = (tmp_path / "summary.md").read_text()
+    section = text[text.index("## Index sent to the tasks"):]
+    assert "| nearest 3-7 | datafusion_distributed | 4 | 0.300 | - | - |" in section
+    # The range of the copies: a cell whose runs differ in what crossed the network is visible.
+    assert "| nearest 3-7 | datafusion_distributed_broadcast | 4 | 0.500 | 0.300 | 0-1 |" in section
+
+
+def test_series_without_a_broadcast_index_has_no_such_section():
+    runs = frame([row(extra=json.dumps({"index_build_s": 0.3})), row(extra=None)])
+    assert report.index_section(runs) == ""

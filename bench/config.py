@@ -29,14 +29,17 @@ REPO = Path(__file__).resolve().parent.parent
 #: (VARIANT_ENV). ballista_flight_py, ballista_flight_rs, sail_stream_py and sail_flight_py
 #: deliver the result to the client (VARIANT_DELIVERY). sail_right: sail with overlap indexing df2
 #: (SAIL_VARIANTS). datafusion_distributed: P workers of datafusion-distributed, every one on a
-#: single CPU, the client is the coordinator (DFD_VARIANTS). polars_bio_parquet, ballista_parquet,
+#: single CPU, the client is the coordinator (DFD_VARIANTS); datafusion_distributed_broadcast,
+#: datafusion_distributed_broadcast_hosts: the same engine with the index sent to the tasks.
+#: polars_bio_parquet, ballista_parquet,
 #: sail_parquet and datafusion_distributed_parquet write the result to Parquet files
 #: (PARQUET_VARIANTS).
 VARIANTS = (
     "polars_bio", "ballista", "ballista_local", "ballista_right", "ballista_flight_py",
     "ballista_flight_rs", "sail", "sail_right", "sail_stream_py", "sail_flight_py",
     "polars_bio_parquet", "ballista_parquet", "sail_parquet",
-    "datafusion_distributed", "datafusion_distributed_parquet",
+    "datafusion_distributed", "datafusion_distributed_parquet", "datafusion_distributed_broadcast",
+    "datafusion_distributed_broadcast_hosts",
 )
 #: The variants of the endpoint "write Parquet" (result mode parquet): every task of an engine -
 #: and polars-bio through DataFusion - writes its part of the result to its own Parquet file in
@@ -60,11 +63,21 @@ VARIANT_ENV: dict[str, dict[str, str]] = {
     "ballista_parquet": {"BIO_INDEX_MODE": "shared", "BIO_OVERLAP_INDEX_SIDE": "smaller"},
 }
 #: Environment of the datafusion-distributed variants (engines/datafusion-distributed-genomics; the
-#: same variables, read by the same code): the index settings of `ballista`.
+#: same variables, read by the same code): the index settings of `ballista`. In
+#: `datafusion_distributed_broadcast` one task builds the index and sends its bytes to the probe
+#: tasks; one of them on every host writes them to the index file - here one for all workers, usually on
+#: the worker that built the index, so the bytes do not leave its memory. In
+#: `datafusion_distributed_broadcast_hosts` every worker counts as a host of its own (DFD_OWN_HOSTS) and
+#: receives a copy, all but one over the network. Merge has no index, so there both are
+#: `datafusion_distributed`.
 DFD_VARIANTS: dict[str, dict[str, str]] = {
     "datafusion_distributed": {"BIO_INDEX_MODE": "shared", "BIO_OVERLAP_INDEX_SIDE": "smaller"},
     "datafusion_distributed_parquet": {"BIO_INDEX_MODE": "shared", "BIO_OVERLAP_INDEX_SIDE": "smaller"},
+    "datafusion_distributed_broadcast": {"BIO_INDEX_MODE": "broadcast", "BIO_OVERLAP_INDEX_SIDE": "smaller"},
+    "datafusion_distributed_broadcast_hosts": {"BIO_INDEX_MODE": "broadcast", "BIO_OVERLAP_INDEX_SIDE": "smaller"},
 }
+#: Variants whose workers get a host name each (`dfd_worker --host`).
+DFD_OWN_HOSTS = frozenset({"datafusion_distributed_broadcast_hosts"})
 #: Ballista variants that deliver every row of the result to the client (result mode stream of
 #: engines/ballista-genomics: the tasks send their batches over Arrow Flight while they compute):
 #: "python" - received in a Python process (bench/runners/ballista_flight_runner.py), as
@@ -111,6 +124,7 @@ VARIANT_ENDPOINT: dict[str, str] = {
     "ballista_flight_rs": "deliver to Rust",
     "polars_bio_parquet": "write Parquet", "ballista_parquet": "write Parquet", "sail_parquet": "write Parquet",
     "datafusion_distributed": "compute", "datafusion_distributed_parquet": "write Parquet",
+    "datafusion_distributed_broadcast": "compute", "datafusion_distributed_broadcast_hosts": "compute",
 }
 #: How the runners deliver the result: "a" (result mode A) - the reference and warm-up runs
 #: report the row count and the checksum, the measured and control runs only the row count (the

@@ -146,7 +146,8 @@ def test_blocks_are_variants_times_parallelism():
         "polars_bio", "ballista", "ballista_local", "ballista_right", "ballista_flight_py",
         "ballista_flight_rs", "sail", "sail_right", "sail_stream_py", "sail_flight_py",
         "polars_bio_parquet", "ballista_parquet", "sail_parquet",
-        "datafusion_distributed", "datafusion_distributed_parquet",
+        "datafusion_distributed", "datafusion_distributed_parquet", "datafusion_distributed_broadcast",
+        "datafusion_distributed_broadcast_hosts",
     )
     assert blocks(cfg) == [Block(v, p) for v in ("polars_bio", "ballista", "sail") for p in (1, 2, 4, 8)]
     assert len(blocks(cfg)) == 12
@@ -503,12 +504,16 @@ def test_parquet_variants_have_the_write_parquet_endpoint():
 
 def test_dfd_variants_use_the_index_settings_of_ballista():
     """The third engine with the same index as `ballista`: built once, overlap indexing the smaller input."""
-    from bench.config import DFD_VARIANTS
+    from bench.config import DFD_OWN_HOSTS, DFD_VARIANTS
 
-    assert set(DFD_VARIANTS) == {"datafusion_distributed", "datafusion_distributed_parquet"}
-    assert all(env == VARIANT_ENV["ballista"] for env in DFD_VARIANTS.values())
-    assert VARIANTS[-2:] == ("datafusion_distributed", "datafusion_distributed_parquet")
-    assert VARIANT_ENDPOINT["datafusion_distributed"] == "compute"
+    shared = ("datafusion_distributed", "datafusion_distributed_parquet")
+    broadcast = ("datafusion_distributed_broadcast", "datafusion_distributed_broadcast_hosts")
+    assert tuple(DFD_VARIANTS) == (*shared, *broadcast) == VARIANTS[-4:]
+    assert all(DFD_VARIANTS[v] == VARIANT_ENV["ballista"] for v in shared)
+    # The same engine with the index sent to the tasks instead of read from a common directory.
+    sent = {**DFD_VARIANTS["datafusion_distributed"], "BIO_INDEX_MODE": "broadcast"}
+    assert all(DFD_VARIANTS[v] == sent for v in broadcast) and DFD_OWN_HOSTS == {broadcast[1]}
+    assert {VARIANT_ENDPOINT[v] for v in ("datafusion_distributed", *broadcast)} == {"compute"}
 
 
 def test_datafusion_distributed_configs_load():
@@ -522,6 +527,26 @@ def test_datafusion_distributed_configs_load():
     trial = load(REPO / "bench" / "conf" / "parquet_memory.yaml")
     assert memory.scenarios == trial.scenarios and memory.parallelism == trial.parallelism
     assert smoke.variants == memory.variants == ("datafusion_distributed", "datafusion_distributed_parquet")
+
+
+def test_index_broadcast_config_loads():
+    """The cost of sending the index: the operations with an index on the pairs with the largest inputs,
+    with a common file, one copy per machine and one copy per worker; not a part of the common series."""
+    cfg = load(REPO / "bench" / "conf" / "index_broadcast.yaml")
+    assert cfg.variants == (
+        "datafusion_distributed", "datafusion_distributed_broadcast", "datafusion_distributed_broadcast_hosts",
+    )
+    assert [s.id for s in cfg.scenarios] == [
+        f"{op}/{pair}" for op in ("overlap", "nearest", "coverage", "subtract") for pair in ("7-8", "8-7", "3-7", "7-3")
+    ]
+    assert cfg.parallelism == (2, 4, 8) and (cfg.warmup, cfg.repeats, cfg.result_mode) == (1, 5, "a")
+    # The copies of the largest index do not fit in memory, one per worker.
+    skipped = {(s.id, b.variant, b.parallelism) for b in blocks(cfg) for s in cfg.scenarios if cfg.skip_reason(s, b)}
+    assert skipped == {("nearest/7-8", "datafusion_distributed_broadcast_hosts", p) for p in (4, 8)}
+    series = load(REPO / "bench" / "conf" / "engines_compare.yaml")
+    assert not set(cfg.variants[1:]) & set(series.variants)
+    assert (cfg.settle_s, cfg.control_tolerance, cfg.control_repeats) == (
+        series.settle_s, series.control_tolerance, series.control_repeats)
 
 
 def test_output_dir_defaults_to_bench_output_in_home():

@@ -17,8 +17,8 @@ permissions:
 jobs:
   tests:
     runs-on: ubuntu-24.04
-    # Two Rust projects with DataFusion on a cold cache: the Ballista binaries and the native
-    # module of sail-genomics (built by `uv sync`).
+    # Three Rust projects with DataFusion on a cold cache: the binaries of Ballista and of
+    # datafusion-distributed, and the native module of sail-genomics (built by `uv sync`).
     timeout-minutes: 90
     env:
       CARGO_TERM_COLOR: always

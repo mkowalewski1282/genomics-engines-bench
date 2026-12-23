@@ -14,7 +14,7 @@ import pytest
 
 from bench import engines, parquet_out
 from bench.checksum import checksum_rows, format_checksum
-from bench.config import Scenario
+from bench.config import DFD_VARIANTS, Scenario
 from bench.cpus import read_layout
 from bench.ops import OPS, UNARY_OPS
 from bench.validity import parse_report
@@ -24,10 +24,10 @@ from bench.validity import parse_report
     pytest.param(1, marks=pytest.mark.parallelism(1)), pytest.param(2, marks=pytest.mark.parallelism(2)),
 ])
 def started(request, tmp_path_factory):
-    """Both variants at P, on running workers: variant -> engine."""
+    """Every variant at P, on running workers: variant -> engine."""
     running = {}
     try:
-        for variant in ("datafusion_distributed", "datafusion_distributed_parquet"):
+        for variant in DFD_VARIANTS:
             tmp = tmp_path_factory.mktemp(f"{variant}_p{request.param}")
             engine = engines.make_engine(
                 variant, request.param, layout=read_layout(), data_root=tmp, log_dir=tmp / "logs", profile="debug",
@@ -63,6 +63,20 @@ def test_dfd_variants_match_the_reference(op, started, parquet_dirs, parquet_exp
     # The index is built on a worker, in a process of the engine: its log has the time.
     assert ("index_build_s" in engine.log_metrics(mark)) == (op not in UNARY_OPS)
 
+    for variant in ("datafusion_distributed_broadcast", "datafusion_distributed_broadcast_hosts"):
+        broadcast = started[variant]
+        mark = broadcast.log_mark()
+        checked = run(broadcast, op, parquet_dirs, monkeypatch, "checksum")
+        assert (checked["rows"], checked["checksum"]) == (want.total(), want_checksum)
+        metrics = broadcast.log_metrics(mark)
+        if op in UNARY_OPS:
+            assert metrics == {}
+            continue
+        assert set(metrics) == {"index_build_s", "index_receive_s", "index_network_copies"}
+        if variant.endswith("_hosts"):
+            # Every worker its own copy; the one that built the index does not send it to itself.
+            assert metrics["index_network_copies"] == broadcast.parallelism - 1
+
     writer = started["datafusion_distributed_parquet"]
     out = tmp_path / "out"
     out.mkdir()
@@ -73,4 +87,4 @@ def test_dfd_variants_match_the_reference(op, started, parquet_dirs, parquet_exp
     assert written["rows"] == files["rows"] == want.total()
     assert files["checksum"] == want_checksum
     assert written["extra"]["result_mode"] == "parquet" and written["extra"]["sync_s"] >= 0
-    assert engine.dead() == writer.dead() == []
+    assert all(e.dead() == [] for e in started.values())
