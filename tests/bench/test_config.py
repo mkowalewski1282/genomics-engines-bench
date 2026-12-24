@@ -582,3 +582,11 @@ def test_output_dir_inside_repo_or_on_dev_shm_is_rejected(where):
 def test_parquet_variant_needs_result_mode_a():
     with pytest.raises(ConfigError, match="need result_mode a"):
         parse(raw(variants=["polars_bio_parquet"], result_mode="full"))
+
+
+@pytest.mark.parametrize("path", sorted((REPO / "bench" / "conf").glob("*.yaml")), ids=lambda p: p.name)
+def test_a_single_control_run_does_not_decide_about_drift(path):
+    """One control run at each end of a block differs by 10-44% on the validation laptop (smoke series of
+    December 2026): with the default tolerance such a series fails although every engine works."""
+    cfg = load(path)
+    assert cfg.control_repeats > 1 or cfg.control_tolerance >= 0.5

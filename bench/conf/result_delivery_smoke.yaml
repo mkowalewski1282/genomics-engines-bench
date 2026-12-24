@@ -16,6 +16,7 @@ parallelism: [1, 8]
 repeats: 1
 warmup: 1
 control_repeats: 1
+control_tolerance: 0.5
 settle_s: 3.0
 seed: 20261130
 result_mode: a
