@@ -6,7 +6,9 @@ import json
 
 import pytest
 
-from bench.validity import Expected, control_drift, drift, invalid_reasons, parse_report, stderr_tail
+from bench.validity import (
+    Expected, caused_by_machine, control_drift, drift, invalid_reasons, parse_report, stderr_tail,
+)
 
 GOOD = {
     "rows": 3, "checksum": "0x00000000000000aa", "t_total_s": 0.5, "phases": {},
@@ -134,3 +136,25 @@ def test_count_report_must_not_carry_a_checksum():
 def test_full_and_checksum_reports_need_a_checksum(mode):
     with pytest.raises(ValueError, match="checksum"):
         parse_report(json.dumps(COUNT), result_mode=mode)
+
+
+@pytest.mark.parametrize("reason,machine", [
+    ("swap: pswpout +18", True),
+    ("swap: pswpout +8927; swap: pswpin +2", True),
+    ("validation run invalid: swap: pswpout +29", True),
+    ("control drift 12%", True),
+    ("control run invalid", True),
+    ("swap: pswpin +1; control drift 12%", True),
+    ("row count 1 ≠ reference 2", False),
+    ("row count 1 ≠ reference 2; swap: pswpout +18", False),
+    ("validation run invalid: checksum 0x1 ≠ reference 0x2; swap: pswpout +18", False),
+    ("exit code 1: out of memory; swap: pswpout +18", False),
+    ("memory guard: MemAvailable 219 MiB < 300 MiB; swap: pswpout +430979", False),
+    ("timeout: 1200 s", False),
+    ("block interrupted: executor_1 died", False),
+    ("", False),
+])
+def test_caused_by_machine(reason, machine):
+    """Swap and the drift of the control runs spoil the time of a run, not its result; next to any other
+    reason they excuse nothing."""
+    assert caused_by_machine(reason) is machine

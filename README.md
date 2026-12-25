@@ -189,7 +189,7 @@ Then, with the machine idle and its swap empty (see [Run protocol](#run-protocol
 ```
 
 Both print a checklist, run a smoke series first (every variant on three scenarios, about 15 minutes),
-stop if it failed, run the comparison and write its report. The times are those of the validation laptop.
+stop if an engine failed in it or gave a wrong result, run the comparison and write its report. The times are those of the validation laptop.
 The result is the directory `bench/results/engines_preview/<timestamp>/` or
 `bench/results/engines_compare/<timestamp>/`; start with its `summary.md`
 ([How to read summary.md](#how-to-read-summarymd)). The same by hand:
@@ -439,7 +439,7 @@ row to Python" with the same transport, and `sail_stream_py` shows Sail's own de
 Connect.) About 6800 runs, 12-14.5 hours; `--variants a,b,...`
 runs a part of a series (recorded in its `env.json`). Before it,
 `bench/conf/engines_compare_smoke.yaml` (every variant, three scenarios, P = 1 and 4, about 13
-minutes) checks that every run is valid, and `bench/conf/datafusion_distributed_smoke.yaml` every scenario of
+minutes) checks that every engine works, and `bench/conf/datafusion_distributed_smoke.yaml` every scenario of
 the newest engine. All follow the [Run protocol](#run-protocol), with release builds of every engine:
 
 ```bash
@@ -567,6 +567,9 @@ A series is a list of blocks, one per (engine, P). Each block follows the same p
   password that runs `swapoff` and `swapon` on the swap device. Without it, pages a block pushed to
   swap came back during the runs of later blocks and invalidated them (swap-in; 280 runs in the
   series of 2026-12-08). A failed reset is a series failure; the block still runs.
+- **Smoke series** (`check_only: true` in their configurations) check the engines, not the times. Runs that are
+  invalid only because of swap or the control runs keep their reason in the results and are listed at the
+  end, but do not fail such a series. Many of them mean too little free memory for a measurement.
 - **Memory guard and timeout.** A run is killed when available memory falls below 300 MiB or when
   it exceeds the time limit (`timeout_s`, 1200 s by default); it is recorded as invalid with the
   reason, the rest of its scenario in the block is skipped, and its engine is stopped at once.

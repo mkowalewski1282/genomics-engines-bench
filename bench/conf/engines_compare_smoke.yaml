@@ -3,8 +3,8 @@
 # overlap with empty partitions at P = 4 (1-2), nearest (3-7: the indexed path), merge (5: the
 # two phases) - at P = 1 and 4. About 13 minutes.
 #   uv run python -m bench.orchestrator bench/conf/engines_compare_smoke.yaml
-# Then check bench/results/engines_compare_smoke/<time>/summary.md: every run valid (the warm-up
-# runs validate the checksum against the reference), pswpout_delta = 0.
+# The last lines say OK or FAILED (every result is compared with the reference: rows, in the warm-up runs
+# also the checksum) and name the runs that touched swap; many of them - too little free memory to measure.
 series: engines_compare_smoke
 scenarios:
   - {op: overlap, pair: "1-2"}
@@ -16,9 +16,10 @@ parallelism: [1, 4]
 repeats: 1
 warmup: 1
 control_repeats: 1
-# This series checks that the engines work, not how fast they are: a single control run at each end of a
-# block differed by up to 44% on the validation laptop, so its drift does not invalidate anything here.
+# This series checks that the engines work, not how fast they are. A single control run at each end of a
+# block differed by up to 44% on the validation laptop, so its drift does not repeat a block here.
 control_tolerance: 100.0
+check_only: true
 settle_s: 3.0
 seed: 20261203
 result_mode: a

@@ -13,6 +13,7 @@ variants: [polars_bio, ballista, sail]
 parallelism: [1, 2]
 repeats: 1
 warmup: 0
+check_only: true
 # The smoke series also checks the extra EXPLAIN ANALYZE run in Ballista blocks.
 explain: true
 seed: 20261001

@@ -590,3 +590,17 @@ def test_a_single_control_run_does_not_decide_about_drift(path):
     December 2026): with the default tolerance such a series fails although every engine works."""
     cfg = load(path)
     assert cfg.control_repeats > 1 or cfg.control_tolerance >= 0.5
+
+
+def test_the_smoke_series_only_check_the_engines():
+    """They stop run_series.sh when an engine does not work, not when the machine swaps; every other
+    series measures."""
+    configs = {p.name: load(p) for p in (REPO / "bench" / "conf").glob("*.yaml")}
+    assert {name for name, cfg in configs.items() if cfg.check_only} == {
+        name for name in configs if name.endswith("smoke.yaml")}
+
+
+def test_check_only_is_a_boolean():
+    assert parse(raw()).check_only is False
+    with pytest.raises(ConfigError, match="check_only"):
+        parse(raw(check_only="yes"))

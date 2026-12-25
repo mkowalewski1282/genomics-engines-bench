@@ -1577,3 +1577,39 @@ def test_a_file_check_that_cannot_start_invalidates_only_its_run(tmp_path, monke
     rows = parquet_rows(summary)
     assert rows.height == 3 and not rows["valid"].any()
     assert all("Parquet files not checked: OSError" in r for r in rows["invalid_reason"].to_list())
+
+
+def _swapping_ballista_overlap(tmp_path):
+    """Arguments and a probe with which the first run of overlap on Ballista swaps out 18 pages."""
+    marker = tmp_path / "swap"
+
+    def args_for(variant, n, scenario):
+        return ["--touch", str(marker)] if (variant, scenario.op) == ("ballista", "overlap") else []
+
+    return args_for, probe(pswpout=lambda: 18 if marker.exists() else 0)
+
+
+def test_swap_does_not_fail_a_check_only_series_but_is_reported(tmp_path):
+    """The warm-up swapped, so in result mode A the measured runs are invalid too: the rows say so and
+    the summary names them, yet the engines work and the series is OK."""
+    args_for, swapping = _swapping_ballista_overlap(tmp_path)
+    cfg = config(check_only=True, result_mode="a")
+    summary = run(tmp_path, cfg=cfg, factory=make_factory(args_for), probe=swapping)
+    assert summary.ok and (summary.invalid, summary.expected, summary.unexpected) == (3, 0, [])
+    assert rows(summary).filter(~pl.col("valid"))["invalid_reason"].to_list() == [
+        "swap: pswpout +18", *["validation run invalid: swap: pswpout +18"] * 2]
+    lines = orch.summary_lines("test", summary)
+    assert lines[0].startswith("test OK: runs 18, invalid 3 (expected 0)")
+    assert "3 runs" in lines[1] and "swap" in lines[1]
+    assert lines[2] == "  machine: ballista P=1 overlap/1-2: swap: pswpout +18"
+
+
+def test_swap_fails_a_series_that_measures(tmp_path):
+    args_for, swapping = _swapping_ballista_overlap(tmp_path)
+    summary = run(tmp_path, cfg=config(result_mode="a"), factory=make_factory(args_for), probe=swapping)
+    assert not summary.ok and len(summary.unexpected) == 3
+
+
+def test_a_wrong_result_fails_a_check_only_series(tmp_path):
+    summary = run(tmp_path, cfg=config(check_only=True), factory=make_factory(_wrong_ballista_merge))
+    assert not summary.ok and len(summary.unexpected) == 3

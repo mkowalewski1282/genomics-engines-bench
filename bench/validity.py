@@ -97,6 +97,18 @@ def invalid_reasons(
     return reasons
 
 
+#: Prefix of a measured run whose warm-up run, which checks the checksum, was invalid.
+VALIDATION_INVALID = "validation run invalid: "
+#: Reasons (their beginnings) that come from the machine: they spoil the time of a run, not its result.
+_MACHINE_REASONS = ("swap: ", "control drift ", "control run invalid")
+
+
+def caused_by_machine(reason: str) -> bool:
+    """Whether an `invalid_reason` names nothing but swap and control runs."""
+    parts = reason.removeprefix(VALIDATION_INVALID).split("; ")
+    return all(part.startswith(_MACHINE_REASONS) for part in parts)
+
+
 def drift(t_start: float, t_end: float) -> float:
     """Relative change of the control-run time between the start and the end of a block."""
     return abs(t_end - t_start) / max(t_start, 1e-9)

@@ -138,6 +138,8 @@ DEFAULT_PARALLELISM = (1, 2, 4, 8)
 #: polars-bio control run with 2 threads; the pair 1-2 took ~0.13 s and its noise exceeded the
 #: threshold), executed 10 times at the start and at the end of a block.
 #: explain: an extra EXPLAIN ANALYZE run of every scenario in Ballista blocks.
+#: check_only: the series checks that the engines work, its times are not used: runs that are invalid only
+#: because of the machine (swap, control runs) do not fail it (bench/validity.py, caused_by_machine).
 #: settle_s: pause before every run, in seconds (0 = none; the reason is in orchestrator.measure).
 #: result_mode: "a" (see RESULT_MODES).
 #: output_dir: where the write Parquet variants write their result files, one subdirectory per
@@ -145,6 +147,7 @@ DEFAULT_PARALLELISM = (1, 2, 4, 8)
 DEFAULTS = {
     "repeats": 5, "warmup": 1, "timeout_s": 1200, "control_tolerance": 0.10,
     "control": {"op": "overlap", "pair": "7-0"}, "control_repeats": 10, "explain": False,
+    "check_only": False,
     "expected_invalid": [], "settle_s": 0.0, "parallelism": list(DEFAULT_PARALLELISM),
     "result_mode": "a", "skip": [], "output_dir": "~/bench_output",
 }
@@ -242,6 +245,7 @@ class SeriesConfig:
     result_mode: str = "a"
     skip: tuple[Skip, ...] = ()
     output_dir: Path = Path("~/bench_output").expanduser()
+    check_only: bool = False
 
     def skip_reason(self, scenario: Scenario, block: Block) -> str | None:
         """The reason the cell (scenario, block) is not run, or None."""
@@ -420,6 +424,9 @@ def parse(raw) -> SeriesConfig:
     explain = raw["explain"]
     if not isinstance(explain, bool):
         raise ConfigError(f"explain: expected true or false, got {explain!r}")
+    check_only = raw["check_only"]
+    if not isinstance(check_only, bool):
+        raise ConfigError(f"check_only: expected true or false, got {check_only!r}")
     control = _scenario(raw["control"], "control")
     expected_invalid = _expected_invalid(raw["expected_invalid"], {*ids, control.id})
     result_mode = raw["result_mode"]
@@ -459,6 +466,7 @@ def parse(raw) -> SeriesConfig:
         result_mode=result_mode,
         skip=_skip(raw["skip"], scenarios),
         output_dir=_output_dir(raw["output_dir"]),
+        check_only=check_only,
     )
 
 

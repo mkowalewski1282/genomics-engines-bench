@@ -47,7 +47,9 @@ from bench.engines import (
 )
 from bench.procutil import EngineError
 from bench.results import ResultsWriter, to_parquet
-from bench.validity import Expected, control_drift, invalid_reasons, parse_report, stderr_tail
+from bench.validity import (
+    VALIDATION_INVALID, Expected, caused_by_machine, control_drift, invalid_reasons, parse_report, stderr_tail,
+)
 
 #: How often, in seconds, the orchestrator checks the runner (time limit, memory guard).
 POLL_S = 0.2
@@ -122,6 +124,8 @@ class SeriesSummary:
     expected: int = 0
     #: Remaining invalid runs: "variant P=p scenario: reason".
     unexpected: list[str] = field(default_factory=list)
+    #: In a check_only series: the runs that are invalid only because of the machine, as above.
+    machine: list[str] = field(default_factory=list)
     failures: list[str] = field(default_factory=list)
 
     @property
@@ -487,7 +491,8 @@ class _Series:
             ):
                 self.summary.expected += 1
             else:
-                self.summary.unexpected.append(
+                machine = self.cfg.check_only and caused_by_machine(reason)
+                (self.summary.machine if machine else self.summary.unexpected).append(
                     f"{row['variant']} P={row['parallelism']} {row['scenario_id']}: {row['invalid_reason']}"
                 )
 
@@ -733,7 +738,7 @@ class _Series:
                 elif not warmup and measured["valid"] and scenario.id in failed_validation:
                     measured = {
                         **measured, "valid": False,
-                        "invalid_reason": f"validation run invalid: {failed_validation[scenario.id]}",
+                        "invalid_reason": VALIDATION_INVALID + failed_validation[scenario.id],
                     }
             row = self.row(scenario, variant, p, eng.cpus, rep, attempt, measured, warmup=warmup,
                            control_position=position)
@@ -926,6 +931,10 @@ def summary_lines(series: str, summary: SeriesSummary) -> list[str]:
         f"{series} {status}: runs {summary.rows}, invalid {summary.invalid} (expected "
         f"{summary.expected}), failures {len(summary.failures)}; results: {summary.parquet}"
     ]
+    if summary.machine:
+        lines.append(f"  {len(summary.machine)} runs invalid only because of the machine (swap, control runs); this "
+                     "series checks the engines, so they do not fail it. Such runs are lost in a measurement")
+        lines += [f"  machine: {m}" for m in summary.machine[:SHOWN_UNEXPECTED]]
     lines += [f"  unexpected: {u}" for u in summary.unexpected[:SHOWN_UNEXPECTED]]
     if len(summary.unexpected) > SHOWN_UNEXPECTED:
         lines.append(f"  ... and {len(summary.unexpected) - SHOWN_UNEXPECTED} more unexpected invalid runs")
